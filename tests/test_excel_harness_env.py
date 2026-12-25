@@ -15,7 +15,7 @@ import pytest
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.datavalidation import DataValidation
 
-HARNESS = Path(__file__).with_name("excel_harness.py")
+HARNESS = Path(__file__).parents[1] / "excel-work" / "excel_harness.py"
 
 # 子の Python すべて（--py の 作成.py も）に読み込ませ、作業フォルダの外への書き込みを記録する
 HOOK = r'''

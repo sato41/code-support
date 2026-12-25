@@ -1,0 +1,107 @@
+"""乱数で作ったブックと変更で、影響の見つけ方と関門を確かめる。正解は random_books.py が別の計算で出す。
+
+回数を増やす: RANDOM_TRIALS=20 python -m pytest tests/test_random.py（1つの種類につき20回）
+"""
+import os
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "excel-work"))
+sys.path.insert(0, str(Path(__file__).parent))
+import excel_harness as h  # noqa: E402
+import random_books as rb  # noqa: E402
+from test_excel_harness import needs_office  # noqa: E402
+
+TRIALS = int(os.environ.get("RANDOM_TRIALS", 1))
+START = int(os.environ.get("RANDOM_START", 0))
+CASES = [(kind, START + n * 100 + i) for i, kind in enumerate(rb.KINDS) for n in range(TRIALS)]
+
+
+def changed(model, kind):
+    for _ in range(50):
+        if new := model.change(kind):
+            return new
+    raise AssertionError("変更を作れない")
+
+
+@pytest.mark.parametrize("kind,seed", [(k, s * 7 + j) for k, s in CASES for j in range(5)])
+def test_every_change_and_every_moved_result_is_found(tmp_path, monkeypatch, kind, seed):
+    monkeypatch.chdir(tmp_path)
+    old = rb.Model(seed)
+    new = changed(old, kind)
+    old.save("book.xlsx")
+    assert h.main(["init", "book.xlsx"]) == 0
+    new.save("book.xlsx")
+    ch, dep, _, _, others = h.impact(h.Project(tmp_path), h.Book(Path("book.xlsx")), h.read_spec(tmp_path)[1])
+    wrote, moved = old.answer(new)
+    assert set(ch) == wrote
+    assert moved <= set(dep), "計算結果が変わったのに影響先に無い"
+    word = {"名前": "名前 ", "入力規則": "入力規則 ", "グラフ": "グラフの数"}.get(kind)
+    assert (len(others) == 1 and others[0].startswith(word)) if word else not others
+
+
+@needs_office
+@pytest.mark.parametrize("kind,seed", CASES)
+def test_gate_stops_the_bad_and_passes_the_good(tmp_path, monkeypatch, capsys, kind, seed):
+    monkeypatch.chdir(tmp_path)
+    old = rb.Model(seed)
+    new = changed(old, kind)
+    old.save("book.xlsx")
+    assert h.main(["init", "book.xlsx"]) == 0
+    # 式のあるシートごとに、答えの分かっている値を1つ書く
+    answers, watched = old.values(), set()
+    text = Path("spec.md").read_text(encoding="utf-8")
+    for s in old.sheets:
+        forms = sorted(c for c, v in old.cells.items() if c[0] == s and isinstance(v, tuple))
+        if forms:
+            c = old.rnd.choice(forms)
+            watched.add(c)
+            text = re.sub(rf"(## R\d+ {re.escape(s)}\n- 範囲: .*\n)", lambda m: m[1] + f"- 確認: {rb.q(s)}!{h.a1(c).split('!')[-1]} = {answers[c]} ± 0.001\n", text)
+    Path("spec.md").write_text(text, encoding="utf-8")
+
+    def confirm_all():
+        for i in h.read_spec(tmp_path)[1]:
+            assert h.main(["confirm", i.id, "乱数の試験で確かめた"]) == 0
+
+    def same_as_office(model):
+        got = h.values(h.Project(tmp_path), h.Book(Path("book.xlsx")))[0]
+        for c, v in model.values().items():
+            g = got.get(c, 0)
+            assert g == v or (not isinstance(v, str) and abs(g - v) < 1e-6), (c, model.text(c), g, v)
+    confirm_all()
+    capsys.readouterr()
+    assert h.main(["save", "出発点"]) == 0, capsys.readouterr().out
+    same_as_office(old)
+    first = Path("book.xlsx").read_bytes()
+
+    new.save("book.xlsx")
+    same_as_office(new)
+    used = kind != "名前" or any(n in str(old.text(c)) for c, v in old.cells.items() if isinstance(v, tuple)
+                               for n in old.names if old.names[n] != new.names[n])
+    harmless = kind in ("見た目", "何もしない") or not used
+    assert (h.main(["save", "見直さずに通そうとする"]) == 0) == harmless, capsys.readouterr().out
+    if not harmless:
+        confirm_all()
+        now = new.values()
+        wrong = any(now[c] != answers[c] for c in watched)
+        capsys.readouterr()
+        assert (h.main(["save", "見直した"]) == 0) == (not wrong and kind not in ("式を値に", "グラフ", "割り算")), capsys.readouterr().out
+    assert h.main(["restore", "2"]) == 0
+    assert Path("book.xlsx").read_bytes() == first
+
+
+@pytest.mark.parametrize("seed", range(START, START + 5 * TRIALS))
+def test_converted_book_can_be_the_source(tmp_path, monkeypatch, capsys, seed):
+    """xlsx2py で .py にしたものを、そのままハーネスの正本にできる。"""
+    import xlsx2py
+    monkeypatch.chdir(tmp_path)
+    rb.Model(seed).save("book.xlsx")
+    assert not xlsx2py.main(["book.xlsx", "make.py"]), capsys.readouterr().out
+    assert h.main(["init", "book.xlsx", "--py", "make.py"]) == 0, capsys.readouterr().err
+    Path("make.py").write_text(Path("make.py").read_text(encoding="utf-8") + "\n# 直した\n", encoding="utf-8")
+    capsys.readouterr()
+    assert h.main(["impact"]) == 0
+    assert "変わったセル 0" in capsys.readouterr().out

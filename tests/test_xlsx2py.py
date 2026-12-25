@@ -8,7 +8,7 @@ import pytest
 from openpyxl.styles import Font
 from openpyxl.worksheet.datavalidation import DataValidation
 
-TOOL = Path(__file__).with_name("xlsx2py.py")
+TOOL = Path(__file__).parents[1] / "excel-work" / "xlsx2py.py"
 
 
 @pytest.mark.parametrize("styled", [False, True])
