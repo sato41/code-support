@@ -1,0 +1,440 @@
+"""Excel（.xlsx）を、それを作り直す Python コード（.py）に変換する。
+
+  python xlsx2py.py 元.xlsx [出力.py]      既定の出力は 元_build.py
+
+出てくる .py は標準ライブラリと openpyxl だけで動く。最後に .py を実際に動かし、できた Excel を元と全セル比べて違いを出す。
+違いか、変換できないもの（マクロなど）があれば終了コード 1。
+"""
+import datetime as dt
+import inspect
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import warnings
+import zipfile
+from pathlib import Path
+
+import openpyxl
+from openpyxl.cell.cell import MergedCell
+from openpyxl.cell.rich_text import CellRichText, TextBlock
+from openpyxl.descriptors import Alias
+from openpyxl.descriptors.serialisable import Serialisable
+from openpyxl.formula.translate import Translator
+from openpyxl.styles.proxy import StyleProxy
+from openpyxl.utils import get_column_letter as CL
+from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
+from openpyxl.xml.functions import tostring
+
+HEAD = '''"""{name} を作り直すコード（xlsx2py.py が変換した）。Python 3.9 以上と openpyxl だけで動く。
+
+使い方: python {py} [出力先.xlsx]      既定は今いるフォルダの {name}
+シートごとに関数が1つ。put＝値と式、fill＝1つ目の式を下へコピー、style＝書式（番号は STYLES）。
+"""
+import datetime
+import sys
+
+import openpyxl
+from openpyxl.cell.rich_text import CellRichText, TextBlock
+from openpyxl.cell.text import InlineFont
+from openpyxl.chart.chartspace import ChartSpace
+from openpyxl.chart.reader import read_chart
+from openpyxl.comments import Comment
+from openpyxl.drawing.spreadsheet_drawing import AbsoluteAnchor, OneCellAnchor, TwoCellAnchor
+from openpyxl.formula.translate import Translator
+from openpyxl.styles import Alignment, Border, Color, Font, GradientFill, PatternFill, Protection, Side
+from openpyxl.utils.cell import coordinate_from_string, column_index_from_string
+from openpyxl.utils.indexed_list import IndexedList
+from openpyxl.worksheet.formula import ArrayFormula
+from openpyxl.xml.functions import fromstring
+
+
+def put(ws, start, rows):
+    """start を左上にして値と式を入れる。None は飛ばす。"""
+    col, row = coordinate_from_string(start)
+    col = column_index_from_string(col)
+    for i, line in enumerate(rows):
+        for j, v in enumerate(line):
+            if v is not None:
+                ws.cell(row + i, col + j).value = v
+
+
+def fill(ws, start, last_row, formula):
+    """start の式を last_row まで下へコピーする（Excel のコピーと同じく参照がずれる）。"""
+    col, row = coordinate_from_string(start)
+    for r in range(row, last_row + 1):
+        ws[f"{{col}}{{r}}"] = Translator(formula, origin=start).translate_formula(f"{{col}}{{r}}")
+
+
+def text(ws, cell, s):
+    """= で始まる文字を、式でなく文字として入れる。"""
+    ws[cell].value = s
+    ws[cell].data_type = "s"
+
+
+def style(ws, n, ranges):
+    font, fill_, border, alignment, number_format, protection = STYLES[n]
+    for rng in ranges.split():
+        cells = ws[rng]
+        for line in cells if isinstance(cells, tuple) else ((cells,),):
+            for c in line:
+                c.font, c.fill, c.border, c.alignment, c.number_format, c.protection = font, fill_, border, alignment, number_format, protection
+
+
+def chart(ws, anchor, xml):
+    ch = read_chart(ChartSpace.from_tree(fromstring(xml)))
+    ch.anchor = anchor
+    ws.add_chart(ch)
+
+'''
+
+TAIL = '''
+
+def build(out):
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+{book}
+    wb.save(out)
+
+
+if __name__ == "__main__":
+    out = sys.argv[1] if len(sys.argv) > 1 else {name!r}
+    build(out)
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except AttributeError:
+        pass
+    print("作った:", out)
+'''
+
+
+class Code:
+    def __init__(self):
+        self.imports = set()
+
+    def obj(self, v):
+        """値を Python の式にする。openpyxl の部品はコンストラクタの形で書く。"""
+        if isinstance(v, StyleProxy):
+            v = v._StyleProxy__target
+        if isinstance(v, CellRichText):
+            return "CellRichText([" + ", ".join(self.obj(x) for x in v) + "])"
+        if isinstance(v, TextBlock):
+            return f"TextBlock({self.obj(v.font)}, {v.text!r})"
+        if isinstance(v, ArrayFormula):
+            return f"ArrayFormula({v.ref!r}, {v.text!r})"
+        if isinstance(v, (list, tuple)):
+            return "[" + ", ".join(self.obj(x) for x in v) + "]"
+        if isinstance(v, Serialisable):
+            cls = type(v)
+            if cls.__name__ not in HEAD:
+                self.imports.add(f"from {cls.__module__} import {cls.__name__}")
+            args = []
+            for n, p in list(inspect.signature(cls.__init__).parameters.items())[1:]:
+                if p.kind in (p.VAR_KEYWORD, p.VAR_POSITIONAL) or n == "extLst" or isinstance(inspect.getattr_static(cls, n, None), Alias):
+                    continue
+                x = getattr(v, n, None)
+                if cls.__name__ == "Color" and n not in ("type", "tint") and n != v.type:
+                    continue                                       # 色は rgb・theme・indexed のどれか1つだけ
+                if cls.__name__ == "Color" and n == "type":
+                    continue
+                default = None if p.default is p.empty else p.default
+                if x is None and default is None or type(x) is type(default) and x == default:
+                    continue
+                args.append(f"{n}={self.obj(x)}")
+            return f"{cls.__name__}({', '.join(args)})"
+        if hasattr(v, "ranges") and hasattr(v, "sorted"):         # MultiCellRange
+            return repr(str(v))
+        if isinstance(v, (str, int, float, bool, type(None), dt.date, dt.time, dt.timedelta)):
+            return repr(v)
+        raise TypeError(f"書き方が分からない: {type(v)}")
+
+
+def xml(tree):
+    return tostring(tree).decode() if isinstance(tostring(tree), bytes) else tostring(tree)
+
+
+def rects(cells):
+    """(行, 列) の集まりを、できるだけ大きい四角の並びにする。"""
+    runs, out = {}, []
+    for r, c in sorted(cells):
+        runs.setdefault(r, []).append(c)
+    live = {}
+    for r in sorted(runs):
+        cs, spans = runs[r], []
+        for c in cs:
+            if spans and spans[-1][1] == c - 1:
+                spans[-1][1] = c
+            else:
+                spans.append([c, c])
+        now = {}
+        for a, b in spans:
+            top = live.pop((a, b), None)
+            now[(a, b)] = [top[0], r] if top and top[1] == r - 1 else [r, r]
+            if top and top[1] != r - 1:
+                out.append((top[0], a, top[1], b))
+        out += [(t0, a, t1, b) for (a, b), (t0, t1) in live.items()]
+        live = now
+    out += [(t0, a, t1, b) for (a, b), (t0, t1) in live.items()]
+    return " ".join(f"{CL(a)}{r0}" if (r0, a) == (r1, b) else f"{CL(a)}{r0}:{CL(b)}{r1}" for r0, a, r1, b in sorted(out))
+
+
+def attrs(code, target, obj, names):
+    """既定と違う属性だけを代入文にする。"""
+    base = type(obj)()
+    return [f"{target}.{n} = {code.obj(getattr(obj, n))}" for n in names if getattr(obj, n, None) != getattr(base, n, None)]
+
+
+def sheet(ws, code, styles, lost):
+    L, cells = [], {}
+    for (r, c), cell in ws._cells.items():
+        if not isinstance(cell, MergedCell):
+            cells[r, c] = cell
+    done, puts, fills, special, empty = set(), {}, [], [], 0
+    formula = lambda x: x is not None and x.data_type == "f" and isinstance(x.value, str)      # noqa: E731
+    for r, c in sorted(cells, key=lambda k: (k[1], k[0])):                                  # 同じ式が下へ続く所をまとめる
+        cell = cells[r, c]
+        if (r, c) in done or not formula(cell):
+            continue
+        e, col, tr = r, CL(c), Translator(cell.value, origin=cell.coordinate)
+        while formula(cells.get((e + 1, c))) and tr.translate_formula(f"{col}{e + 1}") == cells[e + 1, c].value:
+            e += 1
+        if e - r >= 2:
+            fills.append((r, c, f"fill(ws, {cell.coordinate!r}, {e}, {cell.value!r})"))
+            done.update((q, c) for q in range(r, e + 1))
+    for (r, c), cell in sorted(cells.items()):
+        v = cell.value
+        if v is None or (r, c) in done:
+            continue
+        if v == "":
+            empty += 1                                                                      # openpyxl は空文字のセルを書けない
+            continue
+        if isinstance(v, DataTableFormula):
+            lost.append(f"{ws.title}!{cell.coordinate}: データテーブル（What-If）の式")
+        elif isinstance(v, str) and v.startswith("=") and cell.data_type != "f":
+            special.append(f"text(ws, {cell.coordinate!r}, {v!r})")
+        else:
+            puts.setdefault(r, []).append((c, code.obj(v)))
+    blocks = []                                                                             # 横に続く値を1行に、同じ幅で下に続けば1つに
+    for r, vs in sorted(puts.items()):
+        run = []
+        for c, t in vs + [(None, None)]:
+            if run and c != run[-1][0] + 1:
+                a, b, line = run[0][0], run[-1][0], "[" + ", ".join(t_ for _, t_ in run) + "]"
+                hit = next((x for x in reversed(blocks[-60:]) if x[1] == a and x[2] == b and x[3] == r - 1), None)
+                if hit:
+                    hit[3] = r
+                    hit[4].append(line)
+                else:
+                    blocks.append([r, a, b, r, [line]])
+                run = []
+            if c is not None:
+                run.append((c, t))
+    for r, a, b, e, lines in blocks:
+        L.append(f"put(ws, '{CL(a)}{r}', [{lines[0]}])" if len(lines) == 1 else
+                 f"put(ws, '{CL(a)}{r}', [\n        " + ",\n        ".join(lines) + "])")
+    L += [t for _, _, t in sorted(fills)] + special
+    by = {}
+    for k, cell in cells.items():
+        if cell.has_style:
+            key = "(" + ", ".join(code.obj(x) for x in (cell.font, cell.fill, cell.border, cell.alignment)) + f", {cell.number_format!r}, {code.obj(cell.protection)})" \
+                if cell._style not in styles["seen"] else styles["seen"][cell._style]
+            styles["seen"][cell._style] = key
+            by.setdefault(styles["ids"].setdefault(key, len(styles["ids"])), []).append(k)
+    L += [f"style(ws, {n}, {rects(ks)!r})" for n, ks in sorted(by.items())]
+    for (r, c), cell in sorted(cells.items()):
+        if cell.hyperlink:
+            h = cell.hyperlink
+            L.append(f"ws[{cell.coordinate!r}].hyperlink = {code.obj(h)}" if h.location else f"ws[{cell.coordinate!r}].hyperlink = {h.target!r}")
+        if cell.comment:
+            m = cell.comment
+            L.append(f"ws[{cell.coordinate!r}].comment = Comment({m.text!r}, {m.author!r}, height={m.height}, width={m.width})")
+    for k, d in sorted(ws.column_dimensions.items(), key=lambda kv: kv[1].min or 0):
+        t = f"ws.column_dimensions[{k!r}]"
+        if d.min and d.max and d.max > d.min:
+            L.append(f"{t}.min, {t}.max = {d.min}, {d.max}")
+        L += [f"{t}.width = {d.width!r}"] * bool(d.customWidth or d.width != 13) + [f"{t}.hidden = True"] * bool(d.hidden) + [f"{t}.outlineLevel = {d.outlineLevel}"] * bool(d.outlineLevel)
+        if d.has_style:
+            L.append(f"{t}.font, {t}.fill, {t}.number_format = {code.obj(d.font)}, {code.obj(d.fill)}, {d.number_format!r}")
+    for k, d in sorted(ws.row_dimensions.items()):
+        t = f"ws.row_dimensions[{k}]"
+        L += [f"{t}.height = {d.height!r}"] * (d.height is not None) + [f"{t}.hidden = True"] * bool(d.hidden) + [f"{t}.outlineLevel = {d.outlineLevel}"] * bool(d.outlineLevel)
+    L += [f"ws.merge_cells({str(m)!r})" for m in sorted(ws.merged_cells.ranges, key=str)]
+    for dv in ws.data_validations.dataValidation:
+        L.append(f"ws.add_data_validation({code.obj(dv)})")
+    for rng in ws.conditional_formatting:
+        L += [f"ws.conditional_formatting.add({str(rng.sqref)!r}, {code.obj(rule)})" for rule in rng.rules]
+    L += [f"ws.add_table({code.obj(t)})" for t in ws.tables.values()]
+    for n, d in ws.defined_names.items():
+        L.append(f"ws.defined_names[{n!r}] = {code.obj(d)}")
+    if ws.freeze_panes:
+        L.append(f"ws.freeze_panes = {ws.freeze_panes!r}")
+    if ws.auto_filter.ref:
+        L.append(f"ws.auto_filter = {code.obj(ws.auto_filter)}" if ws.auto_filter.filterColumn else f"ws.auto_filter.ref = {ws.auto_filter.ref!r}")
+    if ws.sheet_state != "visible":
+        L.append(f"ws.sheet_state = {ws.sheet_state!r}")
+    L += attrs(code, "ws.sheet_view", ws.sheet_view, ["showGridLines", "zoomScale", "zoomScaleNormal", "showZeros", "rightToLeft", "view", "tabSelected"])
+    L += attrs(code, "ws.sheet_format", ws.sheet_format, ["defaultRowHeight", "defaultColWidth", "customHeight", "baseColWidth"])
+    if ws.sheet_properties.tabColor:
+        L.append(f"ws.sheet_properties.tabColor = {code.obj(ws.sheet_properties.tabColor)}")
+    if ws.sheet_properties.pageSetUpPr:
+        L.append(f"ws.sheet_properties.pageSetUpPr = {code.obj(ws.sheet_properties.pageSetUpPr)}")
+    for n in ("orientation", "paperSize", "scale", "fitToWidth", "fitToHeight"):
+        if getattr(ws.page_setup, n) is not None:
+            L.append(f"ws.page_setup.{n} = {getattr(ws.page_setup, n)!r}")
+    L += [f"ws.page_margins = {code.obj(ws.page_margins)}"]
+    L += [f"ws.{n} = {getattr(ws, n)!r}" for n in ("print_title_rows", "print_title_cols") if getattr(ws, n)]
+    if ws.print_area:
+        area = re.sub(r"(^|,)[^,]*!", r"\1", str(ws.print_area)).replace("$", "")
+        L.append(f"ws.print_area = {area!r}")
+    for n in ("oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"):
+        for side in ("left", "center", "right"):
+            t = getattr(getattr(ws, n), side)
+            L += [f"ws.{n}.{side}.{k} = {getattr(t, k)!r}" for k in ("text", "size", "font", "color") if getattr(t, k) is not None]
+    L += [f"ws.HeaderFooter.{n} = {getattr(ws.HeaderFooter, n)!r}" for n in ("differentOddEven", "differentFirst") if getattr(ws.HeaderFooter, n)]
+    L += attrs(code, "ws.print_options", ws.print_options, ["horizontalCentered", "verticalCentered", "gridLines", "headings"])
+    for n, brk in (("row_breaks", ws.row_breaks), ("col_breaks", ws.col_breaks)):
+        L += [f"ws.{n}.append({code.obj(b)})" for b in brk.brk]
+    if ws.protection.sheet:
+        L.append(f"ws.protection = {re.sub(r'password=[^,)]*(, )?', '', code.obj(ws.protection))}")
+        if ws.protection.password:
+            L.append(f"ws.protection.set_password({ws.protection.password!r}, already_hashed=True)")
+    for ch in ws._charts:
+        L.append(f"chart(ws, {code.obj(ch.anchor)},\n          {xml(ch._write())!r})")
+    if empty:
+        lost.append(f"{ws.title}: 空文字だけのセル {empty} 個（空のセルになる。見た目は同じ）")
+    if ws._images:
+        lost.append(f"{ws.title}: 画像 {len(ws._images)} 個")
+    return L
+
+
+def lost_parts(path):
+    """openpyxl が読まない（＝変換で消える）もの。"""
+    out = []
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        for word, label in (("vbaproject", "マクロ（VBA）"), ("pivottables/", "ピボットテーブル"), ("slicer", "スライサー"), ("externallinks/", "ほかのブックへのリンク"),
+                            ("connections.xml", "外部データの接続"), ("activex", "ActiveX の部品"), ("ctrlprops/", "フォームの部品（ボタンなど）"), ("chartex", "新しい種類のグラフ")):
+            n = sum(word in x.lower() and not x.endswith(".rels") for x in names)
+            if n:
+                out.append(f"{label} {n} 個")
+        sp = ext = 0
+        for x in names:
+            if x.startswith("xl/drawings/drawing"):
+                sp += len(re.findall(rb"<xdr:sp[ >]", z.read(x)))
+            elif x.startswith("xl/worksheets/sheet"):
+                ext += bool(re.search(rb"<x14:(conditionalFormatting|dataValidation|sparkline)", z.read(x)))
+        out += [f"図形・テキストボックス {sp} 個"] * bool(sp) + [f"新しい形の条件付き書式・入力規則・スパークライン（{ext} シート）"] * bool(ext)
+        out += ["動的配列（スピル）の式"] * ("xl/metadata.xml" in names)
+    return out
+
+
+def convert(src, dst):
+    with warnings.catch_warnings(record=True) as warned:                                    # openpyxl が読めずに捨てたもの
+        warnings.simplefilter("always")
+        wb = openpyxl.load_workbook(src, rich_text=True)
+    code, styles, lost = Code(), {"ids": {}, "seen": {}}, lost_parts(src)
+    for m in dict.fromkeys(str(w.message).strip() for w in warned):
+        lost.append("ヘッダー・フッターの一部" if "header or footer" in m else f"openpyxl の警告「{m}」")
+    funcs, book = [], []
+    base = code.obj(wb._fonts[0])                                                           # 列幅の単位は標準の字で決まる
+    book.append(f"wb._fonts = IndexedList([{base}])")
+    book.append(f"wb._named_styles['Normal'].font = {base}")
+    for i, name in enumerate(wb.sheetnames, 1):
+        ws = wb[name]
+        if ws not in wb.worksheets:
+            lost.append(f"{name}: グラフだけのシート")
+            continue
+        body = sheet(ws, code, styles, lost)
+        funcs.append(f"\ndef sheet_{i}(ws):\n    \"\"\"{name.replace(chr(34), '')}\"\"\"\n    " + "\n    ".join(body) + "\n")
+        book.append(f"sheet_{i}(wb.create_sheet({name!r}))")
+    book += [f"wb.defined_names[{n!r}] = {code.obj(d)}" for n, d in wb.defined_names.items()]
+    book.append(f"wb.active = {wb.sheetnames.index(wb.active.title) if wb.active else 0}")
+    if wb.loaded_theme:
+        t = wb.loaded_theme
+        book.insert(0, f"wb.loaded_theme = {t if isinstance(t, bytes) else t.encode()!r}")
+    if wb.calculation.iterate or wb.calculation.calcMode != "auto":
+        book.append(f"wb.calculation = {code.obj(wb.calculation)}")
+    name = Path(src).with_suffix(".xlsx").name
+    table = "\nSTYLES = [      # (字, 塗り, 罫線, 配置, 表示形式, 保護)\n" + "".join(f"    {x},\n" for x in styles["ids"]) + "]\n"
+    head = HEAD.format(name=name, py=Path(dst).name)
+    if code.imports:
+        head = head.replace("\n\n\ndef put(", "\n" + "\n".join(sorted(code.imports)) + "\n\n\ndef put(", 1)
+    Path(dst).write_text(head + table + "\n".join(funcs) + TAIL.format(book="    " + "\n    ".join(book), name=name), encoding="utf-8")
+    return lost
+
+
+def norm(t):
+    """見た目に関係ない書き方の差（小数の最後の桁、配置の False と空）をそろえる。"""
+    t = re.sub(r"\d+\.\d{8,}", lambda m: f"{float(m[0]):.10g}", str(t))
+    return re.sub(r"\w+=(False|0\.0|0)(, |(?=\)))", "", t) if t.startswith("Alignment(") else t
+
+
+def diff(a, b):
+    """元とできた Excel の違い。"""
+    A, B, out = openpyxl.load_workbook(a, rich_text=True), openpyxl.load_workbook(b, rich_text=True), []
+    if [w.title for w in A.worksheets] != [w.title for w in B.worksheets]:
+        return [f"シートの並び: {A.sheetnames} → {B.sheetnames}"]
+    code = Code()
+    std = B._named_styles["Normal"].font if "Normal" in B._named_styles.names else None
+    if not code.obj(A._fonts[0]) == code.obj(B._fonts[0]) == code.obj(std):
+        out.append("標準の字（列幅の単位が変わる）")
+    same = {}
+    for x, y in zip(A.worksheets, B.worksheets):
+        n = {}
+        for k in set(x._cells) | set(y._cells):
+            p, q = x._cells.get(k), y._cells.get(k)
+            u, v = (None if c is None or c.value == "" else c.value for c in (p, q))
+            if code.obj(u) != code.obj(v) if not isinstance(u, DataTableFormula) else True:
+                n.setdefault("値・式", []).append(k)
+            if p is not None and q is not None and not isinstance(p, MergedCell):
+                key = (tuple(p._style), tuple(q._style))
+                if key not in same:
+                    same[key] = all(norm(code.obj(getattr(p, s))).replace(", )", ")") == norm(code.obj(getattr(q, s))).replace(", )", ")") for s in ("font", "fill", "border", "alignment", "number_format", "protection"))
+                if not same[key]:
+                    n.setdefault("書式", []).append(k)
+                if (p.comment and p.comment.text) != (q.comment and q.comment.text) or (p.hyperlink and p.hyperlink.target) != (q.hyperlink and q.hyperlink.target):
+                    n.setdefault("リンク・メモ", []).append(k)
+            elif p is not None and q is None and p.has_style:
+                n.setdefault("書式", []).append(k)
+        out += [f"{x.title}: {t} {len(ks)} か所（{', '.join(CL(c) + str(r) for r, c in sorted(ks)[:5])}）" for t, ks in n.items()]
+        dims = lambda s: ({k: (d.width, d.hidden, d.min, d.max) for k, d in s.column_dimensions.items()}, {k: (d.height, d.hidden) for k, d in s.row_dimensions.items() if d.height or d.hidden})      # noqa: E731
+        for label, f in (("列幅・行の高さ・非表示", dims), ("結合", lambda s: sorted(map(str, s.merged_cells.ranges))),
+                         ("入力規則", lambda s: [code.obj(d) for d in s.data_validations.dataValidation]),
+                         ("条件付き書式", lambda s: [(str(r.sqref), code.obj(q)) for r in s.conditional_formatting for q in r.rules]),
+                         ("グラフ", lambda s: [(code.obj(c.anchor), xml(c._write())) for c in s._charts]), ("画像", lambda s: len(s._images)),
+                         ("テーブル", lambda s: [code.obj(t) for t in s.tables.values()]), ("ウィンドウ枠・表示", lambda s: (s.freeze_panes, s.sheet_state, s.sheet_view.showGridLines, s.sheet_view.zoomScale)),
+                         ("フィルター", lambda s: code.obj(s.auto_filter)), ("保護", lambda s: s.protection.sheet and code.obj(s.protection)),
+                         ("印刷設定", lambda s: (str(s.print_area), s.print_title_rows, s.print_title_cols, code.obj(s.page_margins), str(s.HeaderFooter.to_tree() is not None and xml(s.HeaderFooter.to_tree())), code.obj(s.print_options),
+                                             len(s.row_breaks.brk), len(s.col_breaks.brk), [getattr(s.page_setup, n) for n in ("orientation", "paperSize", "scale", "fitToWidth", "fitToHeight")]))):
+            if norm(f(x)) != norm(f(y)):
+                out.append(f"{x.title}: {label}")
+    if {n: d.attr_text for n, d in A.defined_names.items()} != {n: d.attr_text for n, d in B.defined_names.items()}:
+        out.append("名前の定義")
+    return out
+
+
+def main(argv):
+    warnings.simplefilter("ignore")                                                         # 警告は「変換できないもの」に出す
+    if not 1 <= len(argv) <= 2 or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 2
+    src = Path(argv[0])
+    dst = Path(argv[1]) if len(argv) == 2 else src.with_name(src.stem + "_build.py")
+    lost = convert(src, dst)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "out.xlsx")
+        run = subprocess.run([sys.executable, "-I", str(dst.resolve()), out], cwd=tmp, capture_output=True, text=True)
+        if run.returncode:
+            print(run.stderr[-2000:])
+            print("出てきたコードが動かなかった")
+            return 1
+        bad = diff(src, out)
+    print(f"作った: {dst}（{len(dst.read_text(encoding='utf-8').splitlines())} 行・{dst.stat().st_size // 1024} KB）")
+    print("変換できないもの: " + ("、".join(lost) if lost else "なし"))
+    print("元との違い: " + ("\n  " + "\n  ".join(bad) if bad else "なし（全セルの値・式・書式を比べた）"))
+    return 1 if lost or bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

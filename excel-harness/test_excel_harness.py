@@ -1,0 +1,599 @@
+"""excel_harness.py のテスト。小さなブックを実際に作り、コマンドと同じ入口から動かす。"""
+import re
+import shutil
+import sys
+from pathlib import Path
+
+import openpyxl
+import pytest
+from openpyxl.chart import BarChart, Reference
+
+sys.path.insert(0, str(Path(__file__).parent))
+import excel_harness as h  # noqa: E402
+
+needs_office = pytest.mark.skipif(not (shutil.which("soffice") or shutil.which("libreoffice")), reason="LibreOffice が無い")
+
+
+def make(path="book.xlsx", factor=""):
+    wb = openpyxl.Workbook()
+    a = wb.active
+    a.title = "入力"
+    a.append(["品目", "単価", "数量"])
+    for i in range(1, 6):
+        a.append([f"品{i}", i * 10, i])
+    b = wb.create_sheet("損益")
+    b.append(["品目", "金額"])
+    for i in range(2, 7):
+        b.append([f"=入力!A{i}", f"=入力!B{i}*入力!C{i}{factor}"])
+    b["B8"] = "=SUM(B2:B6)"
+    wb.create_sheet("まとめ")["B1"] = "=損益!B8*1.1"
+    chart = BarChart()
+    chart.add_data(Reference(b, min_col=2, min_row=1, max_row=6))
+    b.add_chart(chart, "D2")
+    wb.save(path)
+
+
+def edit(**cells):
+    wb = openpyxl.load_workbook("book.xlsx")
+    for k, v in cells.items():
+        s, c = k.rsplit("_", 1)
+        wb[s][c] = v
+    # openpyxl は読み込んだグラフを保持するので、部品の点検には影響しない
+    wb.save("book.xlsx")
+
+
+def spec(old, new):
+    p = Path("spec.md")
+    s = p.read_text(encoding="utf-8")
+    assert old in s
+    p.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+
+@pytest.fixture
+def proj(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    make()
+    assert h.main(["init", "book.xlsx"]) == 0
+    spec("- 範囲: 損益!*", "- 範囲: 損益!*\n- 確認: 損益!B8 = 550")
+    spec("- 範囲: まとめ!*", "- 範囲: まとめ!*\n- 確認: まとめ!B1 = 605 ± 0.001")
+    assert h.main(["confirm", "R2", "手計算 10+40+90+160+250=550"]) == 0
+    assert h.main(["confirm", "R3", "手計算 550*1.1=605"]) == 0
+    capsys.readouterr()
+    return tmp_path
+
+
+def ids(out, title):
+    block = out.split(title)[1].split("\n設計項目")[0].split("結果が変わりうる設計項目")[0]
+    return re.findall(r"R\d+", block)
+
+
+def test_without_expected_value_is_not_a_pass(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    make()
+    h.main(["init", "book.xlsx"])
+    assert h.main(["check"]) == 2
+    assert "未検証" in capsys.readouterr().out
+
+
+def test_uncalculated_book_is_not_a_pass(proj, monkeypatch, capsys):
+    monkeypatch.setattr(h.shutil, "which", lambda _: None)      # LibreOffice も Excel の計算結果も無い
+    assert h.main(["check"]) == 2
+    assert "Excel で開いて上書き保存" in capsys.readouterr().out
+
+
+@needs_office
+def test_check_passes_and_save_keeps_a_copy(proj, capsys):
+    assert h.main(["check"]) == 0
+    assert h.main(["save", "確認の値を足した"]) == 0
+    assert (proj / "history/0002_book.xlsx").read_bytes() == (proj / "book.xlsx").read_bytes()
+    assert "確認の値を足した" in (proj / "history/LOG.md").read_text(encoding="utf-8")
+
+
+@needs_office
+def test_change_is_traced_to_other_sheets_and_blocks_save_until_confirmed(proj, capsys):
+    edit(入力_B2=20)
+    assert h.main(["impact"]) == 0
+    out = capsys.readouterr().out
+    assert "入力!B2: 10 → 20" in out and "まとめ" in out.split("影響を受ける式（")[1]
+    assert ids(out, "見直す設計項目") == ["R1"]
+    assert set(re.findall(r"R\d+", out.split("結果が変わりうる設計項目")[1])) == {"R2", "R3"}
+    assert h.main(["save", "単価を変えた"]) == 1      # 見直していない・確認の値も合わない
+    out = capsys.readouterr().out
+    assert "今の値は 560" in out and not (proj / "history/0002_book.xlsx").exists()
+    spec("= 550", "= 560")
+    spec("= 605", "= 616")
+    for i in ("R1", "R2", "R3"):
+        h.main(["confirm", i, "単価20で計算し直した"])
+    assert h.main(["save", "単価を変えた"]) == 0
+
+
+def test_input_range_may_change_without_review(proj, capsys):
+    spec("- 範囲: 入力!*", "- 範囲: 入力!*\n- 入力: 入力!B2:C6")
+    h.main(["confirm", "R1", "入力欄を決めた"])
+    edit(入力_B3=999)
+    h.main(["impact"])
+    assert ids(capsys.readouterr().out, "見直す設計項目") == []
+    edit(入力_A1="名前")
+    h.main(["impact"])
+    assert ids(capsys.readouterr().out, "見直す設計項目") == ["R1"]
+
+
+@pytest.mark.parametrize("cells, expected", [
+    ({"まとめ_B2": "=無い!A1"}, "無いシート: 無い"),
+    ({"まとめ_B2": "=#REF!+1"}, "壊れた参照"),
+    ({"まとめ_B2": "=nashi*2"}, "無い名前: nashi"),
+    ({"まとめ_B2": "=XLOOKUP(1,入力!B:B,入力!C:C)"}, "XLOOKUP に _xlfn."),
+    ({"まとめ_B2": "=B3", "まとめ_B3": "=SUM(B1:B2)"}, "循環参照: まとめ!B2、まとめ!B3"),
+    ({"損益_B4": 90}, "式の列に直接入れた数値: 損益!B4"),
+    ({"損益_B4": "=入力!B4*入力!C5"}, "上下と違う式"),
+])
+def test_formula_problems_are_found(proj, capsys, cells, expected):
+    edit(**cells)
+    h.main(["check"])
+    assert expected in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("formula", ["=SUM(B$1:B1)", "=_xlfn.XLOOKUP(20,入力!B:B,入力!C:C)", '=IF(入力!B2>1,"(","")', "=SUM(入力!2:3)"])
+def test_good_formulas_are_not_reported(proj, capsys, formula):
+    edit(まとめ_C5=formula)
+    h.main(["confirm", "R3", "式を足して確かめた"])
+    capsys.readouterr()
+    h.main(["check"])
+    assert "NG" not in capsys.readouterr().out
+
+
+def test_new_sheet_must_be_in_the_spec(proj, capsys):
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb.create_sheet("追加")["A1"] = "=1+1"
+    wb.save("book.xlsx")
+    assert h.main(["check"]) == 1
+    assert "設計書に無い式: 追加 に 1 個" in capsys.readouterr().out
+
+
+def test_lost_chart_is_found_even_after_a_wip_copy(proj, capsys):
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["損益"]._charts.clear()
+    wb.save("book.xlsx")
+    assert h.main(["save", "途中", "--wip"]) == 0      # 控えを挟んでも隠れない
+    assert h.main(["check"]) == 1
+    assert "グラフ 1→0" in capsys.readouterr().out
+
+
+def test_restore_keeps_a_copy_of_unsaved_work(proj, capsys):
+    before = Path("history/0001_book.xlsx").read_bytes()
+    edit(入力_B2=77)
+    assert h.main(["restore", "1"]) == 0
+    assert Path("book.xlsx").read_bytes() == before
+    kept = list(Path("history").glob("replaced_*_book.xlsx"))
+    assert len(kept) == 1 and openpyxl.load_workbook(kept[0])["入力"]["B2"].value == 77
+
+
+def test_broken_book_can_be_kept_and_restored(proj, capsys):
+    Path("book.xlsx").write_bytes(b"broken")
+    Path("spec.md").unlink()
+    assert h.main(["check"]) == 1
+    assert h.main(["save", "壊れた状態", "--wip"]) == 0
+    assert h.main(["restore", "1"]) == 0
+    assert Path("spec.md").exists() and h.Book(Path("book.xlsx")).formulas
+
+
+def test_tampered_history_is_refused(proj, capsys):
+    make("history/0001_book.xlsx", "*3")
+    assert h.main(["impact"]) == 1
+    assert "保存したときと違う" in capsys.readouterr().err
+
+
+def test_brief_has_rules_formulas_and_says_when_cut(proj, capsys):
+    spec("- （本人に直されたこと・守る約束を1行ずつ）", "- 金額は円")
+    capsys.readouterr()
+    h.main(["brief", "税率を変える", "--id", "R2"])
+    out = capsys.readouterr().out
+    assert "税率を変える" in out and "金額は円" in out and "R3 まとめ" in out
+    assert "損益!B2:B6: =入力!B2*入力!C2（同じ形の式 5セル" in out and "載っていない" not in out
+    h.main(["brief", "x", "--max", "10"])
+    assert "載っていない部分を推測で直さない" in capsys.readouterr().out
+
+
+PY = "import sys; sys.path.insert(0, {d!r})\nimport test_excel_harness as t\nt.make(sys.argv[1], {f!r})\n"
+
+
+def test_py_source_rebuilds_but_never_overwrites_hand_edits(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    d = str(Path(__file__).parent)
+    Path("make.py").write_text(PY.format(d=d, f=""), encoding="utf-8")
+    assert h.main(["init", "book.xlsx", "--py", "make.py"]) == 0
+    Path("make.py").write_text(PY.format(d=d, f="*2"), encoding="utf-8")
+    assert h.main(["impact"]) == 0
+    assert "損益!B2:B6（5セル）" in capsys.readouterr().out
+    edit(入力_B2=5)      # .py を通さず値を直した
+    for f in ("*2", "*3"):      # .py が同じでも、変わっていても止まる
+        Path("make.py").write_text(PY.format(d=d, f=f), encoding="utf-8")
+        assert h.main(["impact"]) == 1
+        assert "入力!B2" in capsys.readouterr().err
+    assert openpyxl.load_workbook("book.xlsx")["入力"]["B2"].value == 5
+
+
+def test_py_source_look_edited_by_hand_is_kept_and_look_in_py_is_applied(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    d = str(Path(__file__).parent)
+    Path("make.py").write_text(PY.format(d=d, f=""), encoding="utf-8")
+    h.main(["init", "book.xlsx", "--py", "make.py"])
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["損益"].column_dimensions["A"].width = 44      # 本人が Excel で幅を直した
+    wb.save("book.xlsx")
+    h.main(["impact"])
+    assert openpyxl.load_workbook("book.xlsx")["損益"].column_dimensions["A"].width == 44      # .py が同じなら触らない
+    look = "import openpyxl\nw = openpyxl.load_workbook(sys.argv[1]); w['損益'].column_dimensions['B'].width = 33; w.save(sys.argv[1])\n"
+    Path("make.py").write_text(PY.format(d=d, f="") + look, encoding="utf-8")
+    capsys.readouterr()
+    h.main(["impact"])
+    assert "前のブックの控え" in capsys.readouterr().err
+    assert openpyxl.load_workbook("book.xlsx")["損益"].column_dimensions["B"].width == 33      # 見た目だけの変更も反映される
+    kept = next(Path("history").glob("replaced_*_book.xlsx"))
+    assert openpyxl.load_workbook(kept)["損益"].column_dimensions["A"].width == 44
+
+
+def test_names_tables_and_untraceable(proj, capsys):
+    from openpyxl.workbook.defined_name import DefinedName
+    from openpyxl.worksheet.table import Table
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb.defined_names["単価"] = DefinedName("単価", attr_text="入力!$B$2:$B$6")
+    wb["入力"].add_table(Table(displayName="表1", ref="A1:C6"))
+    wb["まとめ"]["C1"], wb["まとめ"]["C2"], wb["まとめ"]["C3"] = "=SUM(単価)", "=SUM(表1[数量])", '=INDIRECT("入力!B2")'
+    wb.save("book.xlsx")
+    b = h.Book(Path("book.xlsx"))
+    assert ("まとめ", 1, 3) in b.dependents({("入力", 3, 2)}) and ("まとめ", 2, 3) in b.dependents({("入力", 3, 3)})
+    h.main(["impact"])
+    assert "たどれていない参照がある" in capsys.readouterr().out
+
+
+def test_formulas_turned_into_values_are_not_a_pass(proj, capsys):
+    wb = openpyxl.load_workbook("book.xlsx")
+    for ws in wb:
+        for row in ws.iter_rows():
+            for c in row:
+                if isinstance(c.value, str) and c.value.startswith("="):
+                    c.value = 1
+    wb.save("book.xlsx")
+    for i in ("R2", "R3"):
+        h.main(["confirm", i, "見ずに確認したことにする"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    out = capsys.readouterr().out
+    assert "値に変わった式 12 個" in out and "R2 の確認が合わない" in out
+
+
+@needs_office
+def test_error_values_block_unless_allowed(proj, capsys):
+    edit(まとめ_B3="=1/0")
+    h.main(["confirm", "R3", "式を足した"])
+    assert h.main(["check"]) == 1
+    assert "エラー値の式 1 個" in capsys.readouterr().out
+    spec("- 範囲: まとめ!*", "- 範囲: まとめ!*\n- エラー可: まとめ!B3")
+    h.main(["confirm", "R3", "わざと出している"])
+    assert h.main(["check"]) == 0
+
+
+@needs_office
+def test_item_without_expected_value_is_named(proj, capsys):
+    spec("- 確認: まとめ!B1 = 605 ± 0.001", "")
+    h.main(["confirm", "R3", "確認の値を消した"])
+    assert h.main(["check"]) == 2
+    assert "未検証  R3" in capsys.readouterr().out
+    spec("- 範囲: まとめ!*", "- 範囲: まとめ!*\n- 確認: なし（端末の値しか無い）")
+    h.main(["confirm", "R3", "確かめようが無い"])
+    assert h.main(["check"]) == 0
+    assert "確かめていない（確認: なし（端末の値しか無い））" in capsys.readouterr().out
+
+
+def test_pass_without_libreoffice_when_excel_saved_results(proj, monkeypatch, capsys):
+    """Excel で上書き保存したブック（計算結果入り）なら、LibreOffice が無くても合格できる。"""
+    import zipfile
+    monkeypatch.setattr(h.shutil, "which", lambda _: None)
+    results = {"損益": {**{f"A{i}": f"品{i - 1}" for i in range(2, 7)}, "B2": 10, "B3": 40, "B4": 90, "B5": 160, "B6": 250, "B8": 550},
+               "まとめ": {"B1": 605}}
+    with zipfile.ZipFile("book.xlsx") as z:
+        data = {n: z.read(n) for n in z.namelist()}
+    for n, sheet in (("xl/worksheets/sheet2.xml", "損益"), ("xl/worksheets/sheet3.xml", "まとめ")):
+        def fill(m, vals=results[sheet]):
+            v = vals[m[1]]
+            return f'<c r="{m[1]}"{" t=" + chr(34) + "str" + chr(34) if isinstance(v, str) else ""}>{m[2]}<v>{v}</v></c>'
+        data[n] = re.sub(r'<c r="([A-Z]+\d+)"[^>]*>(<f>[^<]*</f>)<v ?/?>(?:</v>)?</c>', fill, data[n].decode()).encode()
+    with zipfile.ZipFile("book.xlsx", "w") as z:
+        for n, v in data.items():
+            z.writestr(n, v)
+    assert h.uncalculated(Path("book.xlsx")) == 0
+    assert h.main(["check"]) == 0
+    assert h.main(["save", "Excel で計算した"]) == 0
+
+
+def test_table_columns_are_not_loops_and_are_traced_by_column(proj, capsys):
+    from openpyxl.worksheet.table import Table
+    wb = openpyxl.load_workbook("book.xlsx")
+    ws = wb.create_sheet("明細")
+    ws.append(["単価", "数量", "金額"])
+    for i in range(2, 5):
+        ws.append([i, 2, "=表1[[#This Row],[単価]]*表1[[#This Row],[数量]]"])
+    ws["C5"] = "=SUBTOTAL(109,表1[金額])"
+    ws["E1"], ws["E2"], ws["E3"] = "=ROW(E1)", "=SUM(表1[[単価]:[数量]])", "=SUM(表1[無い列])"
+    t = Table(displayName="表1", ref="A1:C5", totalsRowCount=1)
+    ws.add_table(t)
+    wb.save("book.xlsx")
+    b = h.Book(Path("book.xlsx"))
+    assert b.loops() == []
+    assert set(b.dependents({("明細", 3, 1)})) == {("明細", 3, 3), ("明細", 5, 3), ("明細", 2, 5)}
+    h.main(["check"])
+    assert "無い表の列: 表1[無い列]: 明細!E3" in capsys.readouterr().out
+
+
+def test_changed_name_definition_is_an_impact(proj, capsys):
+    from openpyxl.workbook.defined_name import DefinedName
+
+    def define(text):
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb.defined_names["税率"] = DefinedName("税率", attr_text=text)
+        wb["まとめ"]["B1"] = "=損益!B8*税率"
+        wb.save("book.xlsx")
+    define("1.1")
+    h.main(["confirm", "R3", "税率を名前にした"])
+    capsys.readouterr()
+    h.main(["impact"])
+    assert "R3" not in capsys.readouterr().out.split("見直す設計項目")[1].split("結果が")[0]
+    define("1.08")
+    h.main(["impact"])
+    out = capsys.readouterr().out
+    assert "名前 税率: （空） → 1.08" in out
+    assert ids(out, "見直す設計項目") == ["R3"]
+
+
+def test_input_label_does_not_hide_formula_changes_and_stray_cells_are_noted(proj, capsys):
+    spec("- 範囲: 損益!*", "- 範囲: 損益!B2:B8\n- 入力: 損益!*")
+    h.main(["confirm", "R2", "範囲をせばめた"])
+    edit(損益_B8="=SUM(B2:B5)", 損益_D20=7)
+    capsys.readouterr()
+    h.main(["check"])
+    out = capsys.readouterr().out
+    assert "NG  R2 損益: 前に確かめたあと" in out and "入っていないセルが変わった: 損益!D20" in out
+
+
+def test_interrupted_save_does_not_block_the_next_one(proj, capsys):
+    Path("history/0002_book.xlsx").write_bytes(b"half")      # 途中で落ちた写し
+    assert h.main(["save", "控え", "--wip"]) == 0
+    assert Path("history/0002_book.xlsx").read_bytes() == Path("book.xlsx").read_bytes()
+
+
+def test_validation_kept_by_excel_in_the_extension_is_read(proj, capsys):
+    """Excel が拡張部分に書く「別シートを見る入力規則」。openpyxl で保存し直すと消えるので、消えたことも見つける。"""
+    import zipfile
+    ext = ('<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">'
+           '<x14:dataValidations xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main" count="1"><x14:dataValidation type="list" allowBlank="1" '
+           'showErrorMessage="1"><x14:formula1><xm:f>入力!$A$2:$A$6</xm:f></x14:formula1><xm:sqref>D1:D3</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>')
+    with zipfile.ZipFile("book.xlsx") as z:
+        data = {n: z.read(n) for n in z.namelist()}
+    data["xl/worksheets/sheet3.xml"] = data["xl/worksheets/sheet3.xml"].replace(b"</worksheet>", ext.encode() + b"</worksheet>")
+    with zipfile.ZipFile("book.xlsx", "w") as z:
+        for n, v in data.items():
+            z.writestr(n, v)
+    b = h.Book(Path("book.xlsx"))
+    assert b.rule_refs(("まとめ", "D1:D3"))[0] == [("入力", 2, 1, 6, 1)]
+    h.main(["impact"])
+    assert "入力規則 まとめ!D1:D3" in capsys.readouterr().out
+
+
+def test_excel_style_rewrite_of_formulas_is_not_a_change(proj):
+    old = h.Book(Path("book.xlsx"))
+    edit(損益_B8="=sum(b2:b6)", まとめ_B1="='損益'!b8*1.1")
+    assert h.changes(old, h.Book(Path("book.xlsx"))) == {}
+    assert h.canonical("='1月'!A1&'a b'!A1&\"sum\"") == "='1月'!A1&'a b'!A1&\"sum\""
+
+
+@needs_office
+def test_lost_parts_need_a_reason_and_leave_a_trace(proj, capsys):
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["損益"]._charts.clear()
+    wb.save("book.xlsx")
+    assert h.main(["save", "整理"]) == 1
+    assert h.main(["save", "整理", "--removed-ok", "グラフはもう要らない"]) == 0
+    log = Path("history/LOG.md").read_text(encoding="utf-8")
+    assert "グラフ 1→0（わざと: グラフはもう要らない）" in log
+
+
+@needs_office
+def test_item_without_answer_must_be_looked_at_when_its_source_changes(proj, capsys):
+    spec("- 確認: まとめ!B1 = 605 ± 0.001", "- 確認: なし（端末の値しか無い）")
+    h.main(["confirm", "R3", "見た目を確かめた"])
+    assert h.main(["check"]) == 0
+    edit(損益_B8="=SUM(B2:B5)")
+    spec("= 550", "= 300")
+    h.main(["confirm", "R2", "合計の範囲を変えた"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 2
+    assert "未検証  R3 まとめ: 式は同じだが" in capsys.readouterr().out
+    h.main(["confirm", "R3", "330 で妥当と見た"])
+    assert h.main(["check"]) == 0
+
+
+def test_no_expected_value_needs_a_reason(proj, capsys):
+    spec("- 確認: まとめ!B1 = 605 ± 0.001", "- 確認: なし")
+    h.main(["confirm", "R3", "理由を書いていない"])
+    h.main(["check"])
+    assert "未検証  R3 まとめ: 答えの分かっている値が無い" in capsys.readouterr().out
+
+
+def test_name_used_only_by_macro_and_unowned_rules_are_noticed(proj, capsys):
+    from openpyxl.workbook.defined_name import DefinedName
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    def define(ref):
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb.defined_names["対象"] = DefinedName("対象", attr_text=ref)
+        wb.save("book.xlsx")
+    Path("vba_a.txt").write_text("' 貼る場所: 標準モジュール\nSub A()\nRange(\"対象\").Value = 1\nEnd Sub\n", encoding="utf-8")
+    spec("- 範囲: まとめ!*", "- 範囲: まとめ!B1\n- マクロ: vba_a.txt")
+    define("入力!$B$2")
+    h.main(["confirm", "R3", "マクロを足した"])
+    define("入力!$C$2")
+    wb = openpyxl.load_workbook("book.xlsx")
+    dv = DataValidation(type="whole", operator="lessThan", formula1="9")
+    dv.add("H9")
+    wb["まとめ"].add_data_validation(dv)
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    h.main(["check"])
+    out = capsys.readouterr().out
+    assert "NG  R3 まとめ: 前に確かめたあと" in out and "関わらない名前・入力規則が変わった: 入力規則 まとめ!H9" in out
+
+
+@needs_office
+def test_macro_handover_never_says_to_overwrite_the_old_xlsm(proj, capsys):
+    Path("vba_a.txt").write_text("' 貼る場所: ThisWorkbook\nSub A()\nEnd Sub\n", encoding="utf-8")
+    spec("- 範囲: まとめ!*", "- 範囲: まとめ!*\n- マクロ: vba_a.txt")
+    h.main(["confirm", "R3", "マクロを足した"])
+    assert h.main(["save", "マクロを足した"]) == 0
+    out = capsys.readouterr().out
+    assert "book_v2.xlsm" in out and "上書きしない" in out and "貼る場所: ThisWorkbook" in out
+    assert "直す前に必ず本人に頼む" in Path("AGENTS.md").read_text(encoding="utf-8")
+
+
+SMALL_PY = """import sys, openpyxl
+wb = openpyxl.Workbook()
+wb.active.title = "計算"
+wb.active["A1"] = 10
+wb.active["B1"] = "=A1*2"
+wb.save(sys.argv[1])
+"""
+
+
+@pytest.fixture
+def pyproj(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("make.py").write_text(SMALL_PY, encoding="utf-8")
+    assert h.main(["init", "book.xlsx", "--py", "make.py"]) == 0
+
+
+def test_restored_wip_with_newer_py_is_rebuilt(pyproj):
+    Path("make.py").write_text(SMALL_PY.replace("= 10", "= 11"), encoding="utf-8")
+    h.main(["save", "途中", "--wip"])
+    h.main(["restore", "2"])
+    h.main(["impact"])
+    assert openpyxl.load_workbook("book.xlsx").active["A1"].value == 11
+
+
+def test_restored_wip_with_hand_edit_still_stops(pyproj, capsys):
+    edit(計算_A1=99)
+    h.main(["save", "途中", "--wip"])
+    h.main(["restore", "2"])
+    assert h.main(["check"]) == 1
+    assert ".py を通さずに直されている" in capsys.readouterr().err
+    assert openpyxl.load_workbook("book.xlsx").active["A1"].value == 99
+
+
+def test_look_made_by_hand_before_init_py_is_kept_and_told(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    Path("make.py").write_text(SMALL_PY, encoding="utf-8")
+    wb = openpyxl.Workbook()
+    wb.active.title = "計算"
+    wb.active["A1"], wb.active["B1"] = 10, "=A1*2"
+    wb.active.column_dimensions["A"].width = 44
+    wb.save("book.xlsx")
+    assert h.main(["init", "book.xlsx", "--py", "make.py"]) == 0
+    Path("make.py").write_text(SMALL_PY.replace("= 10", "= 11"), encoding="utf-8")
+    h.main(["impact"])
+    assert "保存し直されている" in capsys.readouterr().err
+    kept = next(Path("history").glob("replaced_*_book.xlsx"))
+    assert openpyxl.load_workbook(kept).active.column_dimensions["A"].width == 44
+
+
+def test_data_read_by_py_is_versioned_and_rebuilds(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("data.csv").write_text("10", encoding="utf-8")
+    Path("make.py").write_text(SMALL_PY.replace("= 10", '= int(open("data.csv").read())'), encoding="utf-8")
+    assert h.main(["init", "book.xlsx", "--py", "make.py"]) == 0
+    Path("data.csv").write_text("12", encoding="utf-8")
+    h.main(["impact"])
+    assert openpyxl.load_workbook("book.xlsx").active["A1"].value == 12
+    h.main(["restore", "1"])
+    assert Path("data.csv").read_text(encoding="utf-8") == "10"
+
+
+@pytest.mark.parametrize("formula", ["=SUM(B2:OFFSET(B8,-1,0))", "=SUM(B2:INDEX(B:B,ROW()-1))"])
+def test_sum_up_to_the_row_above_is_not_a_loop(proj, capsys, formula):
+    edit(損益_B8=formula)
+    book = h.Book(Path("book.xlsx"))
+    assert book.loops() == []
+    assert ("損益", 8, 2) in book.dependents({("損益", 4, 2)})      # 間のセルの変更も届く
+    h.main(["check"])
+    out = capsys.readouterr().out
+    assert "循環参照" not in out and "自分を含む範囲" in out
+
+
+def test_real_loop_next_to_offset_is_still_found(proj):
+    edit(損益_B8="=SUM(B2:B8)+OFFSET(B8,-1,0)")
+    assert h.Book(Path("book.xlsx")).loops() == [("損益", 8, 2)]
+
+
+def test_running_total_in_a_table_and_shrunk_table(proj):
+    from openpyxl.worksheet.table import Table
+    wb = openpyxl.load_workbook("book.xlsx")
+    ws = wb["入力"]
+    ws["D1"] = "累計"
+    for r in range(2, 7):
+        ws.cell(r, 4, "=SUM(表1[[#Headers],[単価]]:表1[[#This Row],[単価]])")
+    ws.add_table(Table(displayName="表1", ref="A1:D6"))
+    wb["まとめ"]["B3"] = "=SUM(表1[数量])"
+    wb.save("book.xlsx")
+    b = h.Book(Path("book.xlsx"))
+    assert b.refs(("入力", 4, 4)) == ([("入力", 1, 2, 4, 2)], []) and b.loops() == []
+    h.main(["save", "表", "--wip"])
+    p = h.Project(Path.cwd())
+    p.state["versions"][-1]["kind"] = "合格"
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["入力"].tables["表1"].ref = "A1:D4"
+    wb.save("book.xlsx")
+    assert ("まとめ", 3, 2) in h.impact(p, h.Book(Path("book.xlsx")), h.read_spec(Path.cwd())[1])[1]
+
+
+def test_expected_text_and_dates(proj):
+    import datetime
+    book = h.Book(Path("book.xlsx"))
+    day = datetime.datetime(2026, 12, 25)
+    vals = {("損益", 1, 1): "001", ("損益", 1, 2): day, ("損益", 1, 3): day, ("損益", 1, 4): True, ("損益", 1, 5): 100}
+    for good in ("A1 = 001", 'A1 = "001"', "B1 = 損益!C1", "B1 = 2026-12-25", "D1 = TRUE", "E1 = 100"):
+        assert h.run_test("損益!" + good, vals, book) is None, good
+    for bad in ("A1 = 1", "E1 = 99", "B1 = 2026-12-24", 'E1 = "100.0"'):
+        assert h.run_test("損益!" + bad, vals, book), bad
+
+
+def test_quotes_excel_adds_to_number_formats_are_not_a_change(proj):
+    old = h.Book(Path("book.xlsx"))
+    for fmt in ("yyyy年m月d日", 'yyyy"年"m"月"d"日"'):
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["入力"]["B2"].number_format = fmt
+        wb.save("book.xlsx")
+        old, before = h.Book(Path("book.xlsx")), old
+    assert h.changes(before, old) == {}
+
+
+@needs_office
+@pytest.mark.parametrize("formula", ["=IFERROR(_xlfn.XLOOKUP(20,入力!B:B,入力!C:C),605)", "=SUM(_xlfn._xlws.FILTER(入力!B2:B6,入力!B2:B6>10))"])
+def test_wrong_value_hidden_by_iferror_is_not_a_pass(proj, capsys, formula):
+    """LibreOffice が知らない関数は IFERROR が隠す。たまたま「確認」と合っても合格にしない。"""
+    edit(まとめ_A9=formula, まとめ_B1="=A9")
+    h.main(["confirm", "R3", "式を変えて確かめた"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 2
+    out = capsys.readouterr().out
+    assert "影響先 2 個" in out and "R3 の確認「まとめ!B1 = 605 ± 0.001」: LibreOffice では計算できない" in out
+
+
+@needs_office
+def test_result_saved_by_libreoffice_is_not_trusted_as_excel(proj, capsys):
+    import subprocess
+    edit(まとめ_B1="=IFERROR(_xlfn.XLOOKUP(20,入力!B:B,入力!C:C),605)")
+    office = shutil.which("soffice") or shutil.which("libreoffice")
+    subprocess.run([office, f"-env:UserInstallation={(Path.cwd() / 'lo').as_uri()}", "--headless", "--convert-to", "xlsx", "--outdir", "out", "book.xlsx"],
+                   check=True, capture_output=True)
+    shutil.copyfile("out/book.xlsx", "book.xlsx")
+    assert h.uncalculated(Path("book.xlsx")) == 0
+    h.main(["check"])
+    assert "計算できない関数を使う式と、その影響先 1 個" in capsys.readouterr().out
