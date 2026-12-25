@@ -105,3 +105,23 @@ def test_converted_book_can_be_the_source(tmp_path, monkeypatch, capsys, seed):
     capsys.readouterr()
     assert h.main(["impact"]) == 0
     assert "変わったセル 0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("seed", range(START, START + 10 * TRIALS))
+def test_changed_text_reaches_the_items_that_depend_on_it(tmp_path, monkeypatch, seed):
+    """もとになる項目の文章だけが変わったとき、それを直接見ている項目だけを知らせ、確かめたら消える。"""
+    monkeypatch.chdir(tmp_path)
+    m = rb.Model(seed)
+    m.save("book.xlsx")
+    assert h.main(["init", "book.xlsx"]) == 0
+    top = m.rnd.choice(m.sheets)
+    text = Path("spec.md").read_text(encoding="utf-8")
+    Path("spec.md").write_text(re.sub(rf"(## R\d+ {re.escape(top)}\n)", lambda x: x[1] + "- 決まりを変えた\n", text), encoding="utf-8")
+
+    def below():
+        items = h.read_spec(tmp_path)[1]
+        return {i.title for i in h.below_changed_text(h.Project(tmp_path), items, h.Book(Path("book.xlsx")))}
+    assert below() == {s for s in m.sheets if top in m.seen_by(s)}
+    for i in h.read_spec(tmp_path)[1]:
+        assert h.main(["confirm", i.id, "説明が合うのを確かめた"]) == 0
+    assert below() == set()

@@ -194,6 +194,15 @@ class Model:
             raise ValueError(kind)
         return m
 
+    def seen_by(self, sheet):
+        """sheet の式が直接見ている、ほかのシート。"""
+        out = set()
+        for c, v in self.cells.items():
+            if c[0] == sheet and isinstance(v, tuple):
+                t = v[1]
+                out |= {x[0] for x in t if isinstance(x, tuple)} | {self.names[x][0] for x in t if x in self.names} | ({t[1]} if t[0] == "match" else set())
+        return out - {sheet}
+
     def save(self, path):
         wb = openpyxl.Workbook()
         wb.remove(wb.active)

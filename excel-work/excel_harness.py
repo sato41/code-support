@@ -671,6 +671,27 @@ def source_print(item: Item, items: list[Item], book: Book) -> str:
                    if c in book.formulas or not any(inside(c, b) for b in free)])
 
 
+def above_print(item: Item, items: list[Item], book: Book) -> str:
+    """この項目の式が直接見ている、ほかの項目の文章の指紋（式は同じでも、もとの決まりや意味が変わったことに気づくため）。"""
+    seen = {b for c in book.pick(item.boxes) if c in book.formulas for b in book.refs(c)[0]}
+    return digest([(x.title, x.text.strip()) for x in items if x is not item and any(overlap(a, b) for a in x.boxes for b in seen)])
+
+
+def confirmation(item: Item, items: list[Item], book: Book, note: str, time: str) -> dict:
+    return {"print": item_print(item, book), "source": source_print(item, items, book), "above": above_print(item, items, book), "note": note, "time": time}
+
+
+def below_changed_text(p: "Project", items: list[Item], book: Book) -> list[Item]:
+    """自分は変わっていないが、もとになる項目の文章が、最後に確かめたあとで変わった項目。"""
+    out = []
+    for i in items:
+        now = item_print(i, book)
+        seen = [x["above"] for x in p.state["confirmed"].get(i.id, []) if x["print"] == now and "above" in x]
+        if seen and above_print(i, items, book) != seen[-1]:
+            out.append(i)
+    return out
+
+
 # ---- 版と状態 ----------------------------------------------------------------
 class Project:
     def __init__(self, root: Path):
@@ -992,6 +1013,8 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         seen = [x.get("source") for x in p.state["confirmed"].get(i.id, []) if x["print"] == now]
         if seen and source_print(i, items, book) not in seen:
             un.append(f"{i.id} {i.title}: 式は同じだが、もとになる値か式が変わった。「確認」では確かめられない式があるので、数字を見て confirm する")
+    if below := below_changed_text(p, items, book):
+        warn.append(f"もとになる項目の文章が変わった: {'、'.join(f'{i.id} {i.title}' for i in below)}。説明や決まりが今も合うかを見て confirm する")
     # 式
     odd: dict[str, list[Cell]] = collections.defaultdict(list)
     for c, f in book.formulas.items():
@@ -1209,7 +1232,7 @@ def init(root: Path, name: str, py: str | None) -> int:
         (root / guide).write_text(AGENTS.format(me=Path(__file__).name, spec=SPEC, how=how, book=name, intake=(IN_PY if py else IN_XLSX).format(book=name)), encoding="utf-8")
         items = read_spec(root)[1]
         for i in items:      # 出発点の中身を基準にする（正しいと確かめたという意味ではない）
-            p.state["confirmed"][i.id] = [{"print": item_print(i, book), "source": source_print(i, items, book), "note": "始めたときの中身（正しさは未確認）", "time": ""}]
+            p.state["confirmed"][i.id] = [confirmation(i, items, book, "始めたときの中身（正しさは未確認）", "")]
         p.save("始めたときの状態（正しさは未確認）", "", [])
     except BaseException:
         shutil.rmtree(root / HISTORY)      # いま作ったばかりの空の履歴だけを片付ける
@@ -1267,7 +1290,7 @@ def command(a: argparse.Namespace) -> int:
         if len(a.note.strip()) < 5:
             raise Stop("何をどう確かめたかを書く")
         p.state["confirmed"].setdefault(a.id, []).append(
-            {"print": item_print(item, book), "source": source_print(item, items, book), "note": a.note, "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")})
+            confirmation(item, items, book, a.note, datetime.datetime.now().strftime("%Y-%m-%d %H:%M")))
         with open(p.dir / "LOG.md", "a", encoding="utf-8") as f:
             f.write(f"- 確認 {a.id} {item.title}: {a.note}\n")
         p.write_state()
@@ -1291,6 +1314,9 @@ def command(a: argparse.Namespace) -> int:
         print("\n".join(f"  {i.id} {i.title}" for i in must) or "  なし")
         print("結果が変わりうる設計項目（式は同じ。数字が妥当かを見る）")
         print("\n".join(f"  {i.id} {i.title}" for i in maybe) or "  なし")
+        if below := below_changed_text(p, items, book):
+            print("もとになる項目の文章が変わった設計項目（説明や決まりが今も合うかを見て confirm）")
+            print("\n".join(f"  {i.id} {i.title}" for i in below))
         blind = {o for c in book.formulas for o in book.refs(c)[1] if o.startswith("追えない")}
         if blind:
             print(f"たどれていない参照がある（影響先に漏れがありうる）: {'、'.join(sorted(blind)[:5])}")
