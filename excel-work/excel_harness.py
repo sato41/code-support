@@ -26,6 +26,7 @@ import functools
 import getpass
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -40,6 +41,7 @@ try:
     import openpyxl
     from openpyxl.formula import Tokenizer
     from openpyxl.utils import FORMULAE, column_index_from_string, get_column_letter
+    from openpyxl.utils.datetime import to_excel
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 except ImportError:
     sys.exit("openpyxl 3.1 以上が要る。pip install -U openpyxl を実行する")
@@ -97,6 +99,7 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
   自分で計算し直し、計算の過程を confirm に書く。式も変えたときは、先に元の式のまま、新しい入力で合うことを確かめる。
 - 新しめの関数（XLOOKUP・IFS・TEXTJOIN・AGGREGATE・STDEV.S など）は、.py や openpyxl で書くとき `_xlfn.` を前に付ける（check が見つける）。
 - `--removed-ok`・「確認: なし」・「エラー可」は、本人がよいと言ったときだけ使い、理由に本人の言葉を書く（履歴に残る）。
+  反復計算を有効にするときと、循環を足すときも同じ。その言葉には「反復計算」か「循環」を入れる。
 - 終了コード 2（未検証）は合格ではない。何が未検証かを報告に書く。
 - 本人に直されたことは、{spec} の「決まり」に本人の言葉で1行足す（次の AI に渡る）。
 - マクロが要るときは VBA を vba_名前.txt に書き、{spec} の項目に「- マクロ: vba_名前.txt」と書く。実行できないので「動いた」と書かない。
@@ -689,7 +692,7 @@ def item_print(item: Item, book: Book) -> str:
                    sorted(map(repr, names.items())), sorted(rules.items()), item.macro_print))
 
 
-TEST = re.compile(r"((?:'(?:[^']|'')*'|[^'<>=])+?)\s*(<=|>=|<>|=|<|>)\s*(.+?)(?:\s*(?:±|\+/?-)\s*([\d.eE-]+))?")
+TEST = re.compile(r"((?:'(?:[^']|'')*'|[^'<>=])+?)\s*(<=|>=|<>|=|<|>)\s*(.+?)(?:\s*(?:±|\+/?-)\s*(\d+(?:\.\d+)?(?:[eE]-?\d+)?))?")
 
 
 def read_test(text: str) -> tuple[Box, str, str, str | None] | None:
@@ -1007,7 +1010,7 @@ def unknown_to_office(book: Book) -> set[Cell]:
     rx = re.compile(r"(?<![\w.])(?:_xlfn\.)?(?:_xlws\.)?(?:" + "|".join(OFFICE_CANNOT) + r")\(", re.I)
 
     def uses(f):
-        return any(t == "FUNC" and rx.match(v) or (t, s) == ("OPERAND", "RANGE") and ACROSS.match(v) and v[0] == "'" for t, s, v in tokens(f))
+        return any(t == "FUNC" and rx.match(v.rpartition(":")[2]) or (t, s) == ("OPERAND", "RANGE") and ACROSS.match(v) and v[0] == "'" for t, s, v in tokens(f))
     start = set()
     for c, f in book.formulas.items():
         try:
@@ -1018,43 +1021,78 @@ def unknown_to_office(book: Book) -> set[Cell]:
     return start | set(book.dependents(start))
 
 
+def as_time(text: str) -> datetime.datetime | None:
+    """「2026/1/5」「2026-01-05 9:30」を日時にする。無い日付や、後ろに説明が付いたものは None。"""
+    m = re.fullmatch(r"(\d{4})([/-])(\d{1,2})\2(\d{1,2})(?:[ T](\d{1,2}):(\d\d)(?::(\d\d))?)?", text)
+    try:
+        return datetime.datetime(*(int(x or 0) for x in m.group(1, 3, 4, 5, 6, 7))) if m else None
+    except ValueError:
+        return None
+
+
+def as_value(text: str) -> datetime.datetime | float | None:
+    """「1,200」「5%」「2026/1/5」を数か日時にする。読めなければ None。"""
+    try:
+        v = as_time(text) or float(text.rstrip("%").replace(",", "")) / (100 if text.endswith("%") else 1)
+    except ValueError:
+        return None
+    return v if isinstance(v, datetime.datetime) or math.isfinite(v) else None
+
+
+def comparable(v):
+    """計算結果を、数・日時・文字のどれかにそろえる。空と "" は同じ。"""
+    if v is None or isinstance(v, bool):
+        return "" if v is None else str(v).upper()
+    if isinstance(v, datetime.date):
+        v = v if isinstance(v, datetime.datetime) else datetime.datetime.combine(v, datetime.time())
+        return (v + datetime.timedelta(milliseconds=500)).replace(microsecond=0)      # 計算の端数で1秒ずれるのを防ぐ
+    return v if isinstance(v, (int, float)) else str(v)
+
+
 def run_test(text: str, vals: dict[Cell, object], book: Book) -> str | None:
-    """「損益!B5 = 120 ± 0.01」。合えば None、違えば理由。"""
+    """「損益!B5 = 120 ± 0.01」。合えば None、違えば理由。読めないものを「違う」とみなすと「<>」が必ず合格になるので、読めなければ NG。"""
     if not (got := read_test(text)):
         return "書き方が違う（例: 損益!B5 = 120 ± 0.01）"
     left, sign, side, width = got
-
-    def value(box):
-        return vals.get(box[:3], 0 if box[:3] not in book.cells else None)
     if left[0] not in book.sheets:
         return f"シート {left[0]} が無い"
-    a, right = vals.get(left[:3]), parse_ref(side, None)
+    a, right = comparable(vals.get(left[:3])), parse_ref(side, None)
+    now = f"今の値は {short(a) or '（空）'}"
+    unread = f"「{short(side)}」を数や日付として読めない（説明は「- 内容:」に書く。文字は \"…\" で囲む）。{now}"
     if right and right[0] in book.sheets and right[1:3] == right[3:5]:
-        b = value(right)
-    elif isinstance(a, str) or side.startswith('"'):
-        b = side.strip('"')      # 文字どうしは文字のまま比べる（001 と 1 は違う）
-    elif isinstance(a, datetime.date) and (d := re.match(r"(\d{4})/(\d{1,2})/(\d{1,2})(?!\d)", side)):
-        b = f"{d[1]}-{int(d[2]):02d}-{int(d[3]):02d}" + side[d.end():]      # 2026/1/5 とも書ける
-    else:
-        b = side
-        try:
-            b = float(b.rstrip("%").replace(",", "")) / (100 if b.endswith("%") else 1)
-        except ValueError:
-            if isinstance(a, (int, float)) and not isinstance(a, bool) and not (sign == "<>" and b in ERRORS):
-                return f"「{short(b)}」を数として読めない（説明は「- 内容:」に書く）。今の値は {short(a)}"
-    if sign == "<>" and isinstance(b, str) and not side.startswith('"') and b not in ERRORS and not right and not re.fullmatch(r"\d{4}-\d\d-\d\d( [\d:]+)?|TRUE|FALSE", b):
-        return f"「<> {short(b)}」の右を読めない（説明は「- 内容:」に書く。文字と比べるなら \"…\" で囲む）"      # 読めないまま比べると、必ず違うので合格になる
-    a, b = ({True: "TRUE", False: "FALSE"}[x] if isinstance(x, bool) else x.isoformat().removesuffix("T00:00:00").replace("T", " ") if isinstance(x, datetime.date) else x for x in (a, b))
-    num = all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (a, b))
-    tol = float(width) if width else 1e-9 * max(1, abs(b)) if num else 0
-    if not num:
-        a, b = ("" if a is None else str(a)), str(b)
-        ok = {"=": a == b, "<>": a != b}.get(sign)
-        if ok is None:
-            return f"大小を比べられない（今の値: {short(a)}）"
-    else:
+        b = comparable(vals.get(right[:3], 0 if right[:3] not in book.cells else None))
+    elif side.startswith('"'):
+        b = side[1:-1]
+        if not re.fullmatch(r'"[^"]*"', side):      # 閉じたあとに説明が付いている
+            return unread
+        if not isinstance(a, str):
+            if sign == "<>" and as_value(b) is not None:
+                return f"数や日付と比べるときは「\"」で囲まない。{now}"
+            if sign == "=":      # 囲まれていれば、数や日付も文字として比べる
+                a = str(a).removesuffix(" 00:00:00") if isinstance(a, datetime.datetime) else str(a)
+    elif side in ERRORS or side.upper() in ("TRUE", "FALSE"):
+        b = side.upper()
+    elif isinstance(a, str) and sign == "=":
+        b = side      # 文字どうしは文字のまま比べる（001 と 1 は違う）
+    elif (b := as_value(side)) is None:
+        return unread
+    if {type(a), type(b)} <= {int, float, datetime.datetime} and isinstance(a, datetime.datetime) != isinstance(b, datetime.datetime):
+        a, b = (to_excel(x) if isinstance(x, datetime.datetime) else x for x in (a, b))      # 書式だけの違いなので、日付の通し番号で比べる
+    num, day = (all(isinstance(x, t) for x in (a, b)) for t in ((int, float), datetime.datetime))
+    if num:
+        tol = float(width) if width else 1e-9 * max(1, abs(b))
         ok = {"=": abs(a - b) <= tol, "<>": abs(a - b) > tol, "<": a < b, ">": a > b, "<=": a <= b + tol, ">=": a >= b - tol}[sign]
-    return None if ok else f"今の値は {short(a) or '（空）'}"
+    elif sign in ("=", "<>") and type(a) is type(b):
+        ok = (a == b) == (sign == "=")
+    elif day:
+        ok = {"<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b}[sign]
+    elif sign in ("<", ">", "<=", ">="):
+        return f"大小を比べられない。{now}"
+    else:      # 種類が違う。空のセルは 0 とも同じとみなし、文字やエラーの値は数や日付と比べない
+        ok = sign == "<>" and not isinstance(a, str)
+        if sign == "<>" and a and not ok:
+            return f"数や日付と比べられない。{now}"
+    return None if ok else now
 
 
 def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = None) -> tuple[list[str], list[str], list[str]]:
@@ -1124,18 +1162,26 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             ng.append(f"入力規則 {k[0]}!{k[1]}: 候補の範囲 {'、'.join(map(box_text, boxes))} が空")
     if broken := [k[1] for k, v in book.names.items() if "#REF!" in v]:
         warn.append(f"壊れた名前の定義: {'、'.join(broken[:5])}")
+    loops = book.loops()
+    fresh = loops
+    if loops and book.iterate and old.iterate:      # 前からある循環は、見直し済み。行を足して番地がずれても、式の形が同じなら前からあるとみなす
+        seen_before = collections.Counter((c[0], pattern(old.formulas[c], c[1], c[2])) for c in old.loops())
+        fresh = []
+        for c in loops:
+            k = (c[0], pattern(book.formulas[c], c[1], c[2]))
+            seen_before[k] -= 1
+            if seen_before[k] < 0:
+                fresh.append(c)
+    new_loop = [f"循環参照: {some(fresh)}"] if fresh else []
     if book.iterate and not old.iterate:      # AI が NG を消すために付けると、うっかり作った循環が隠れる
-        text = "反復計算（循環を許す設定）を新しく有効にしている"
-        if removed_ok:
-            warn.append(f"{text}（わざと: {removed_ok}）")
-        else:
-            ng.append(f'{text}。無効に戻す（本人がよいと言ったときだけ --removed-ok "その言葉"）')
-    if loops := book.loops():
-        if book.iterate and (old.iterate or removed_ok):
-            warn.append(f"循環参照（ブックで反復計算が有効。値が落ち着くかを Excel で確かめる）: {some(loops)}")
-        else:
-            ng.append(f"循環参照: {some(loops)}")
-    elif any("OFFSET(" in f or "INDEX(" in f for f in book.formulas.values()) and (maybe := book.loops(sure=False)):
+        new_loop.append("反復計算（循環を許す設定）を新しく有効にしている")
+    if new_loop and book.iterate and re.search("反復|循環|収束", removed_ok or ""):
+        warn += [f"{x}（わざと: {removed_ok}）" for x in new_loop]
+    elif new_loop:
+        ng += [x + ('。戻す（本人がよいと言ったときだけ、「反復計算」か「循環」の入ったその言葉を --removed-ok に書く）' if book.iterate else "") for x in new_loop]
+    if loops and book.iterate:
+        warn.append(f"循環参照がある（反復計算が有効）。値が落ち着くかを Excel で確かめる: {some(loops)}")
+    if not loops and any("OFFSET(" in f or "INDEX(" in f for f in book.formulas.values()) and (maybe := book.loops(sure=False)):
         warn.append(f"OFFSET・INDEX が自分を含む範囲を指している（循環でないかを Excel で確かめる）: {some(maybe)}")
     odd_one = []
     for (s, r, c), f in book.formulas.items():

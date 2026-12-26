@@ -576,7 +576,8 @@ def test_quotes_excel_adds_to_number_formats_are_not_a_change(proj):
 
 
 @needs_office
-@pytest.mark.parametrize("formula", ["=IFERROR(_xlfn.XLOOKUP(20,入力!B:B,入力!C:C),605)", "=SUM(_xlfn._xlws.FILTER(入力!B2:B6,入力!B2:B6>10))"])
+@pytest.mark.parametrize("formula", ["=IFERROR(_xlfn.XLOOKUP(20,入力!B:B,入力!C:C),605)", "=SUM(_xlfn._xlws.FILTER(入力!B2:B6,入力!B2:B6>10))",
+                                     "=IFERROR(SUM(入力!B2:_xlfn.XLOOKUP(20,入力!B:B,入力!B:B))*0+605,605)"])
 def test_wrong_value_hidden_by_iferror_is_not_a_pass(proj, capsys, formula):
     """LibreOffice が知らない関数は IFERROR が隠す。たまたま「確認」と合っても合格にしない。"""
     edit(まとめ_A9=formula, まとめ_B1="=A9")
@@ -857,8 +858,31 @@ def test_turning_iteration_on_does_not_hide_a_new_loop(tmp_path, monkeypatch, ca
     h.main(["check", "--removed-ok", "本人: 収束計算にしてよい"])
     out = capsys.readouterr().out
     assert "NG  循環参照" not in out and "わざと: 本人: 収束計算にしてよい" in out
+    h.main(["check", "--removed-ok", "本人: グラフは要らない"])      # 別の件の了承では通さない
+    out = capsys.readouterr().out
+    assert "NG  循環参照" in out and "NG  反復計算" in out
     h.main(["impact"])
     assert "反復計算（循環を許す設定）: 有効にした" in capsys.readouterr().out
+
+
+@needs_office
+def test_new_loop_in_an_iterating_book_needs_words(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cells = {"計!A1": "=B1*0.5+10", "計!B1": "=A1*0.5"}
+
+    def on(wb):
+        wb.calculation.iterate = True
+    begin(cells, "確認: 計!A1 = 13.333 ± 0.05", change=on)
+    write_book({**cells, "計!C1": "=D1*0.5+1", "計!D1": "=C1"}, change=on)
+    h.main(["confirm", "R1", "足した式を確かめた"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    assert "NG  循環参照: 計!C1、計!D1" in capsys.readouterr().out
+    write_book({"計!A2": "=B2*0.5+10", "計!B2": "=A2*0.5", "計!A1": "見出し"}, change=on)      # 上に1行入れただけ
+    h.main(["check"])
+    assert "NG  循環参照" not in capsys.readouterr().out
+    write_book({**cells, "計!C1": "=D1*0.5+1", "計!D1": "=C1"}, change=on)
+    assert h.main(["check", "--removed-ok", "本人: 循環のままでよい"]) == 0
 
 
 def test_book_without_calc_settings(tmp_path, monkeypatch, capsys):
@@ -927,6 +951,12 @@ def test_sheets_added_hidden_or_moved_are_shown(tmp_path, monkeypatch, capsys):
     assert "シート 空: 足した" in out and "シートの並びが変わった" in out and "シート メモ: 隠した" in out
 
 
+class FakeBook:
+    """結果が "" になる式があるブックの代わり。"""
+    def __init__(self, book, cells):
+        self.sheets, self.cells = book.sheets, {**book.cells, **dict.fromkeys(cells, '=""')}
+
+
 def test_ways_to_write_the_answer(tmp_path, monkeypatch):
     import datetime
     monkeypatch.chdir(tmp_path)
@@ -934,8 +964,28 @@ def test_ways_to_write_the_answer(tmp_path, monkeypatch):
     book, v = h.Book(Path("book.xlsx")), {("計", 1, 1): 1200, ("計", 2, 1): datetime.datetime(2026, 1, 5)}
     for good in ("計!A1 ＝ 1200", "計!A1 = 1,200", "計!A1 = 1190 +/- 10", "計!A2 = 2026/1/5", "計!A2 = 2026-01-05"):
         assert h.run_test(good, v, book) is None, good
-    assert "数として読めない" in h.run_test("計!A1 = 1200（手計算）", v, book)
-    assert "数として読めない" in h.run_test("計!A1 <> 0（空でない）", v, book) and h.run_test("計!A1 <> #N/A", v, book) is None
-    assert "右を読めない" in h.run_test("計!A2 <> 2026/1/6（祝日）", v, book) and "右を読めない" in h.run_test("計!A9 <> 0（空でない）", v, book)
-    assert h.run_test("計!A2 <> 2026/1/6", v, book) is None and h.run_test('計!A1 <> "あ"', v, book) is None
-    assert h.run_test("計!A2 = 2026/1/6", v, book) and h.run_test("計!A2 = 2026/1/50", v, book)
+    v |= {("計", 10, 1): 46027, ("計", 3, 1): "あ", ("計", 4, 1): True, ("計", 5, 1): "#N/A", ("計", 6, 1): datetime.datetime(2026, 1, 5, 10, 30)}
+    for good in ("計!A1 <> 0", "計!A1 <> #N/A", '計!A1 <> "あ"', "計!A1 <> 計!A2", "計!A2 <> 2026/1/6", "計!A2 >= 2026/1/5", '計!A3 <> "い"', "計!A3 = あ",
+                 "計!A4 <> false", "計!A4 = TRUE", '計!A1 = "1200"', '計!A2 = "2026-01-05"', "計!A5 = #N/A", "計!A6 = 2026/1/5 10:30", "計!A8 = 計!A9", "計!A10 = 2026/1/5", "計!A2 = 46027", "計!A1 = 1199.99 ± 1e-1"):
+        assert h.run_test(good, {**v, ("計", 8, 1): None, ("計", 9, 1): None}, FakeBook(book, {("計", 8, 1), ("計", 9, 1)})) is None, good
+    # 右を読めないまま「違う」とみなすと、必ず合格になる
+    for bad in ("計!A1 = 1200（手計算）", "計!A1 <> 0（空でない）", "計!A2 <> 2026/1/6（祝日）", "計!A2 <> 2026-13-45", "計!A2 <> B1", "計!A2 <> 無い!B1", "計!A2 <> 計!B1:B3",
+                "計!A7 <> 0（空でない）", "計!A7 <> 0", '計!A7 <> ""', "計!A3 <> い", "計!A3 <> 0", "計!A5 <> 0", "計!A5 <> #N/A", "計!A6 <> 2026-01-05 10:30", "計!A2 = 2026/1/6",
+                "計!A2 = 2026/1/50", "計!A4 <> TRUE", "計!A8 <> 計!A9", "計!A7 = 0", '計!A7 <> ""（空でない）', '計!A3 <> "あ"（祝日）', '計!A1 <> "1200"', '計!A2 <> "2026/1/5"',
+                '計!A1 = "1200"（手計算）', "計!A2 <> 46027", "計!A10 <> 2026/1/5", "計!A1 = 120 ± 0..1", "計!A1 <> 5 ± -1", "計!A1 = inf", "計!A1 = 1e999", "計!A1 <> nan", "計!A1 = "):
+        assert h.run_test(bad, {**v, ("計", 8, 1): None, ("計", 9, 1): None}, FakeBook(book, {("計", 8, 1), ("計", 9, 1)})), bad
+
+
+def test_equal_and_not_equal_never_both_pass():
+    """値と書き方の組み合わせを総当たりし、例外が出ず、「=」と「<>」が同時に合格しないことを確かめる。"""
+    import datetime
+    book = FakeBook(type("B", (), {"sheets": ["計"], "cells": {("計", 1, 1): 1}}), {("計", 2, 1)})
+    values = [None, "", 0, 1200, 0.05, "あ", "1200", True, "#N/A", datetime.datetime(2026, 1, 5), datetime.datetime(2026, 1, 5, 9, 30), datetime.time(9, 30), 46027]
+    sides = ["0", "1,200", "5%", '"あ"', '"1200"', '""', '"', '""（説明）', "TRUE", "#N/A", "2026/1/5", "2026-01-05 9:30", "2026-13-45", "あ", "0（説明）", "計!A2",
+             "計!A1:A2", "無い!A1", "B1", "inf", "46027", "", "9:30"]
+    for a in values:
+        for b in (None, "", 0, "あ", datetime.datetime(2026, 1, 5)):
+            for side in sides:
+                for width in ("", " ± 1", " ± 0..1"):
+                    got = [h.run_test(f"計!A1 {sign} {side}{width}", {("計", 1, 1): a, ("計", 2, 1): b}, book) for sign in ("=", "<>", "<", ">=")]
+                    assert got[0] or got[1], (a, b, side + width)
