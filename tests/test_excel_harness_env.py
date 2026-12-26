@@ -60,6 +60,7 @@ def fill(path, results):
             t = ' t="str"' if isinstance(v, str) else ""
             return f'<c r="{m[1]}"{t}>{m[2]}<v>{v}</v></c>'
         data[n] = re.sub(r'<c r="([A-Z]+\d+)"[^>]*>(<f>[^<]*</f>)<v ?/?>(?:</v>)?</c>', put, data[n].decode()).encode()
+    data["xl/workbook.xml"] = re.sub(rb"<calcPr[^>]*>", b'<calcPr calcId="191029"/>', data["xl/workbook.xml"])      # Excel が保存した印
     with zipfile.ZipFile(path, "w") as z:
         for n, v in data.items():
             z.writestr(n, v)

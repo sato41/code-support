@@ -32,3 +32,35 @@ def test_round_trip(tmp_path, styled):
     assert [[c.value for c in row] for row in got.iter_rows()] == [[c.value for c in row] for row in ws.iter_rows()]
     assert got.print_area == ws.print_area
     assert got["A1"].font.b is styled and len(got.data_validations.dataValidation) == 1
+
+
+def run(cwd, *args, **env):
+    import os
+    return subprocess.run([sys.executable, str(TOOL), *args], cwd=cwd, capture_output=True, env={**os.environ, **env})
+
+
+def test_existing_py_is_not_overwritten(tmp_path):
+    openpyxl.Workbook().save(tmp_path / "book.xlsx")
+    (tmp_path / "make.py").write_text("# 直したもの\n", encoding="utf-8")
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 1 and "既にある" in r.stderr.decode("utf-8")
+    assert (tmp_path / "make.py").read_text(encoding="utf-8") == "# 直したもの\n"
+
+
+def test_unreadable_files_are_told_in_one_line(tmp_path):
+    (tmp_path / "broken.xlsx").write_bytes(b"x")
+    for name in ("none.xlsx", "old.xls", "broken.xlsx"):
+        r = run(tmp_path, name)
+        assert r.returncode == 1 and r.stderr.decode("utf-8").startswith(f"止めた: {name} を開けない") and b"Traceback" not in r.stderr
+    openpyxl.Workbook().save(tmp_path / "book.xlsx")
+    assert "フォルダが無い" in run(tmp_path, "book.xlsx", "none/make.py").stderr.decode("utf-8")
+
+
+def test_output_does_not_stop_on_characters_the_console_lacks(tmp_path):
+    from openpyxl.worksheet.formula import DataTableFormula
+    wb = openpyxl.Workbook()
+    wb.active.title = "計🙂"
+    wb.active["A1"] = DataTableFormula(ref="A1:A2", r1="B1", dt2D=False)
+    wb.save(tmp_path / "book.xlsx")
+    r = run(tmp_path, "book.xlsx", PYTHONIOENCODING="cp932")
+    assert "計🙂!A1: データテーブル" in r.stdout.decode("utf-8") and b"Traceback" not in r.stderr

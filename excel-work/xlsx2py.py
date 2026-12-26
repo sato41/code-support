@@ -3,7 +3,7 @@
   python xlsx2py.py 元.xlsx [出力.py]      既定の出力は 元_build.py
 
 出てくる .py は標準ライブラリと openpyxl だけで動く。最後に .py を実際に動かし、できた Excel を元と全セル比べて違いを出す。
-違いか、変換できないもの（マクロなど）があれば終了コード 1。
+違いか、変換できないもの（マクロなど）があれば終了コード 1。出力の名前の .py が既にあれば、上書きせずに止まる。
 """
 import datetime as dt
 import inspect
@@ -24,6 +24,7 @@ from openpyxl.descriptors.serialisable import Serialisable
 from openpyxl.formula.translate import Translator
 from openpyxl.styles.proxy import StyleProxy
 from openpyxl.utils import get_column_letter as CL
+from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 from openpyxl.xml.functions import tostring
 
@@ -353,7 +354,7 @@ def convert(src, dst):
     if wb.loaded_theme:
         t = wb.loaded_theme
         book.insert(0, f"wb.loaded_theme = {t if isinstance(t, bytes) else t.encode()!r}")
-    if wb.calculation.iterate or wb.calculation.calcMode != "auto":
+    if wb.calculation and (wb.calculation.iterate or wb.calculation.calcMode != "auto"):
         book.append(f"wb.calculation = {code.obj(wb.calculation)}")
     name = Path(src).with_suffix(".xlsx").name
     table = "\nSTYLES = [      # (字, 塗り, 罫線, 配置, 表示形式, 保護)\n" + "".join(f"    {x},\n" for x in styles["ids"]) + "]\n"
@@ -416,18 +417,33 @@ def diff(a, b):
 
 def main(argv):
     warnings.simplefilter("ignore")                                                         # 警告は「変換できないもの」に出す
+    for s in (sys.stdout, sys.stderr):
+        if hasattr(s, "reconfigure"):                                                       # 端末以外（AI やファイル）へは UTF-8 で出す。出せない文字があっても止まらない
+            s.reconfigure(errors="replace") if s.isatty() else s.reconfigure(encoding="utf-8", errors="replace")
     if not 1 <= len(argv) <= 2 or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 2
     src = Path(argv[0])
     dst = Path(argv[1]) if len(argv) == 2 else src.with_name(src.stem + "_build.py")
+    if dst.exists():                                                                        # 直したあとの .py を、元の Excel の中身で消さない
+        print(f"止めた: {dst} は既にある。別の名前にするか、別の場所へ移してからやり直す", file=sys.stderr)
+        return 1
+    if not dst.parent.is_dir():
+        print(f"止めた: {dst.parent} というフォルダが無い", file=sys.stderr)
+        return 1
+    try:
+        openpyxl.load_workbook(src, read_only=True).close()
+    except (OSError, KeyError, zipfile.BadZipFile, InvalidFileException) as e:
+        print(f"止めた: {src} を開けない（.xls は先に Excel で .xlsx に保存する）: {str(e).splitlines()[0]}", file=sys.stderr)
+        return 1
     lost = convert(src, dst)
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "out.xlsx")
-        run = subprocess.run([sys.executable, "-I", str(dst.resolve()), out], cwd=tmp, capture_output=True, text=True)
+        run = subprocess.run([sys.executable, "-I", str(dst.resolve()), out], cwd=tmp, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if run.returncode:
             print(run.stderr[-2000:])
-            print("出てきたコードが動かなかった")
+            dst.unlink()                                                                    # いま作ったもの。残すと、やり直しが「既にある」で止まる
+            print("出てきたコードが動かなかった（作った .py は消した）")
             return 1
         bad = diff(src, out)
     print(f"作った: {dst}（{len(dst.read_text(encoding='utf-8').splitlines())} 行・{dst.stat().st_size // 1024} KB）")

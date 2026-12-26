@@ -299,6 +299,7 @@ def test_pass_without_libreoffice_when_excel_saved_results(proj, monkeypatch, ca
             v = vals[m[1]]
             return f'<c r="{m[1]}"{" t=" + chr(34) + "str" + chr(34) if isinstance(v, str) else ""}>{m[2]}<v>{v}</v></c>'
         data[n] = re.sub(r'<c r="([A-Z]+\d+)"[^>]*>(<f>[^<]*</f>)<v ?/?>(?:</v>)?</c>', fill, data[n].decode()).encode()
+    data["xl/workbook.xml"] = re.sub(rb"<calcPr[^>]*>", b'<calcPr calcId="191029"/>', data["xl/workbook.xml"])
     with zipfile.ZipFile("book.xlsx", "w") as z:
         for n, v in data.items():
             z.writestr(n, v)
@@ -596,7 +597,7 @@ def test_result_saved_by_libreoffice_is_not_trusted_as_excel(proj, capsys):
     shutil.copyfile("out/book.xlsx", "book.xlsx")
     assert h.uncalculated(Path("book.xlsx")) == 0
     h.main(["check"])
-    assert "計算できない関数を使う式と、その影響先 1 個" in capsys.readouterr().out
+    assert re.search("計算できない関数.*その影響先 1 個", capsys.readouterr().out)
 
 
 def test_py_that_writes_the_book_itself_cannot_destroy_it(tmp_path, monkeypatch, capsys):
@@ -715,3 +716,226 @@ def test_removed_ok_needs_words(proj):
 
 def test_guide_for_py_tells_how_to_take_in(pyproj):
     assert ".py に移し" in Path("AGENTS.md").read_text(encoding="utf-8")
+
+
+def write_book(cells, path="book.xlsx", change=None):
+    """{"計!A1": 値} からブックを作る。"""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for k, v in cells.items():
+        s, c = k.rsplit("!", 1)
+        (wb[s] if s in wb.sheetnames else wb.create_sheet(s))[c] = v
+    if change:
+        change(wb)
+    wb.save(path)
+
+
+def begin(cells, *lines, change=None):
+    """始めて、最後のシートの項目に行を足し、全部を確かめたことにする。"""
+    write_book(cells, change=change)
+    assert h.main(["init", "book.xlsx"]) == 0
+    p = Path("spec.md")
+    head, mark, tail = p.read_text(encoding="utf-8").rpartition("!*\n")
+    p.write_text(head + mark + "".join(f"- {x}\n" for x in lines) + tail, encoding="utf-8")
+    for i in h.read_spec(Path.cwd())[1]:
+        assert h.main(["confirm", i.id, "試験で確かめた"]) == 0
+
+
+@needs_office
+def test_zeros_written_by_xlsxwriter_are_not_results(tmp_path, monkeypatch, capsys):
+    """XlsxWriter は計算していない式に 0 を入れる。それを計算結果と信じると、エラーのある表が合格になる。"""
+    import zipfile
+    monkeypatch.chdir(tmp_path)
+    begin({"計!A1": 5, "計!A2": "=A1-5", "計!A3": "=A1/0"}, "確認: 計!A2 = 0")
+    with zipfile.ZipFile("book.xlsx") as z:
+        data = {n: z.read(n) for n in z.namelist()}
+    data["xl/worksheets/sheet1.xml"] = re.sub(rb"(</f>)(?:<v ?/>|<v></v>)", rb"\1<v>0</v>", data["xl/worksheets/sheet1.xml"])
+    assert b'fullCalcOnLoad="1"' in data["xl/workbook.xml"]      # XlsxWriter も openpyxl も同じ印を付ける
+    with zipfile.ZipFile("book.xlsx", "w") as z:
+        for n, v in data.items():
+            z.writestr(n, v)
+    assert h.uncalculated(Path("book.xlsx")) == 0
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    assert "エラー値の式 1 個（LibreOffice の計算結果）: 計!A3" in capsys.readouterr().out
+
+
+@needs_office
+def test_range_across_sheets_is_traced(tmp_path, monkeypatch, capsys):
+    """=SUM('1月:3月'!A1) は間のシートも見ている。LibreOffice は引用符付きを計算できないので、合格にも NG にもしない。"""
+    monkeypatch.chdir(tmp_path)
+    cells = {"1月!A1": 1, "2月!A1": 2, "3月!A1": 3, "ほか!A1": 9, "計!A1": "=SUM('1月:3月'!A1)", "計!A2": "=A1*2"}
+    begin(cells, "確認: 計!A1 = 6")
+    write_book({**cells, "2月!A1": 20})
+    p = h.Project(tmp_path)
+    _, dep, _, maybe, _ = h.impact(p, h.Book(p.book_path), h.read_spec(tmp_path)[1])
+    assert set(dep) == {("計", 1, 1), ("計", 2, 1)} and [i.title for i in maybe] == ["計"]
+    write_book({**cells, "ほか!A1": 10})
+    p = h.Project(tmp_path)
+    assert not h.impact(p, h.Book(p.book_path), h.read_spec(tmp_path)[1])[1]
+    write_book(cells, change=lambda wb: wb.move_sheet("ほか", -1))      # 並びを変えただけで、間に入る
+    p = h.Project(tmp_path)
+    _, dep, _, _, named = h.impact(p, h.Book(p.book_path), h.read_spec(tmp_path)[1])
+    assert ("計", 1, 1) in dep and named == ["シートの並びが変わった"]
+    write_book(cells)
+    capsys.readouterr()
+    assert h.main(["check"]) == 2
+    assert "シートをまたぐ範囲" in capsys.readouterr().out
+
+
+def test_sheet_named_like_a_cell_keeps_the_same_pattern(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cells = {f"Q1!A{r}": r for r in range(1, 9)} | {f"計!A{r}": f"='Q1'!A{r}*2" for r in range(1, 9)}
+    begin({**cells, "計!A5": "='Q1'!A5*3"}, "確認: なし（形だけを見る）")
+    capsys.readouterr()
+    h.main(["brief", "x"])
+    assert "計!A1:A4: ='Q1'!A1*2（同じ形の式 4セル" in capsys.readouterr().out
+    h.main(["check"])
+    assert "上下と違う式か、式の列に直接入れた数値: 計!A5" in capsys.readouterr().out
+
+
+def test_far_away_formatted_cell_does_not_stall(tmp_path, monkeypatch):
+    """最後の行に書式だけのセルがあると、間の空のセルを全部作って終わらなくなっていた。"""
+    import time
+    monkeypatch.chdir(tmp_path)
+
+    def far(wb):
+        wb["計"]["Z1048576"].number_format = "0.00"
+    start = time.time()
+    begin({"計!A1": 1, "計!B1": "=A1*2"}, "確認: 計!B1 = 2", change=far)
+    assert time.time() - start < 10
+
+
+@needs_office
+def test_sheets_without_cells_and_quotes_in_sheet_names(tmp_path, monkeypatch, capsys):
+    """グラフだけ・空のシートには項目を作らない（作ると始めた直後から NG になる）。シート名の ' と = も読める。"""
+    monkeypatch.chdir(tmp_path)
+    begin({"it's!A1": 1, "A=B!A1": 1, "A=B!B1": "=A1*2"}, "確認: 'A=B'!B1 = 2", change=lambda wb: wb.create_sheet("グラフ"))
+    items = h.read_spec(tmp_path)[1]
+    assert [(i.id, i.title, i.bad) for i in items] == [("R1", "it's", []), ("R2", "A=B", [])]
+    capsys.readouterr()
+    assert h.main(["check"]) == 0, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("formula,expected", [("=_xlfn.FILTER(A1:A3,A1:A3>0)", "FILTER に _xlfn._xlws. が"), ("=SORT(A1:A3)", "SORT に _xlfn._xlws. が"),
+                                              ("=_xlfn._xlws.SORT(A1:A3)", None), ("=UNIQUE(A1:A3)", "UNIQUE に _xlfn. が")])
+def test_filter_and_sort_need_the_longer_prefix(tmp_path, monkeypatch, capsys, formula, expected):
+    monkeypatch.chdir(tmp_path)
+    begin({"計!A1": 1, "計!B1": formula}, "確認: なし（書き方だけを見る）")
+    capsys.readouterr()
+    h.main(["check"])
+    out = capsys.readouterr().out
+    assert expected in out if expected else "付いていない" not in out
+
+
+@needs_office
+def test_loop_is_allowed_when_the_book_iterates(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cells = {"計!A1": "=B1*0.5+10", "計!B1": "=A1*0.5"}
+
+    def on(wb):
+        wb.calculation.iterate = True
+    begin(cells, "確認: 計!A1 = 13.333 ± 0.05", change=on)
+    capsys.readouterr()
+    assert h.main(["check"]) == 0
+    assert "反復計算が有効" in capsys.readouterr().out
+    write_book(cells)
+    assert h.main(["check"]) == 1
+
+
+def test_turning_iteration_on_does_not_hide_a_new_loop(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    begin({"計!A1": 1, "計!B1": "=A1*2"}, "確認: 計!B1 = 2")
+
+    def on(wb):
+        wb.calculation.iterate = True
+    write_book({"計!A1": "=B1*0.5+10", "計!B1": "=A1*0.5"}, change=on)
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    out = capsys.readouterr().out
+    assert "循環参照: 計!A1" in out and "新しく有効にしている" in out
+    h.main(["check", "--removed-ok", "本人: 収束計算にしてよい"])
+    out = capsys.readouterr().out
+    assert "NG  循環参照" not in out and "わざと: 本人: 収束計算にしてよい" in out
+    h.main(["impact"])
+    assert "反復計算（循環を許す設定）: 有効にした" in capsys.readouterr().out
+
+
+def test_book_without_calc_settings(tmp_path, monkeypatch, capsys):
+    """Excel 以外の道具が書いたブックには calcPr が無いことがある。"""
+    import zipfile
+    monkeypatch.chdir(tmp_path)
+    write_book({"計!A1": 1})
+    with zipfile.ZipFile("book.xlsx") as z:
+        data = {n: z.read(n) for n in z.namelist()}
+    data["xl/workbook.xml"] = re.sub(rb"<calcPr[^>]*>", b"", data["xl/workbook.xml"])
+    with zipfile.ZipFile("book.xlsx", "w") as z:
+        for n, v in data.items():
+            z.writestr(n, v)
+    assert openpyxl.load_workbook("book.xlsx").calculation is None
+    assert h.main(["init", "book.xlsx"]) == 0
+    import xlsx2py
+    assert xlsx2py.main(["book.xlsx", "make.py"]) == 0
+
+
+def test_values_only_book_passes_without_libreoffice(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(h.shutil, "which", lambda _: None)
+    begin({"計!A1": 1}, "確認: 計!A1 = 1")
+    assert h.main(["check"]) == 0
+
+
+def test_name_that_spans_sheets_and_column_named_like_a_cell(tmp_path, monkeypatch):
+    from openpyxl.workbook.defined_name import DefinedName
+    monkeypatch.chdir(tmp_path)
+    cells = {"1月!A1": 1, "3月!A1": 3, "ほか!A1": 9, "計!A1": "=合計*2"}
+
+    def name(wb):
+        wb.defined_names["合計"] = DefinedName("合計", attr_text="SUM('1月:3月'!$A$1)")
+    begin(cells, change=name)
+    write_book(cells, change=lambda wb: (name(wb), wb.move_sheet("ほか", -1)))
+    p = h.Project(tmp_path)
+    assert ("計", 1, 1) in h.impact(p, h.Book(p.book_path), h.read_spec(tmp_path)[1])[1]
+    f = "=表1[[#This Row],[Q1]]*2"
+    assert h.pattern(f, 2, 3) == h.pattern(f, 3, 3)
+    assert h.pattern("=[1]Q1!A2*2", 2, 3) == h.pattern("=[1]Q1!A3*2", 3, 3)
+
+
+@needs_office
+def test_unknown_function_hidden_by_iferror_is_noted(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    begin({"計!A1": 1, "計!B1": '=IFERROR(BDP("x","PX_LAST"),0)', "計!B2": "=SUMIFS(A1:A1,A1:A1,1)", "計!B3": "=SUM(A1:INDEX(A:A,1))"}, "確認: なし（端末の値）")
+    capsys.readouterr()
+    assert h.main(["check"]) == 0
+    out = capsys.readouterr().out
+    assert "標準に無い関数 BDP" in out and out.count("標準に無い関数") == 1
+
+
+def test_sheets_added_hidden_or_moved_are_shown(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cells = {"計!A1": 1, "メモ!A1": "x"}
+    begin(cells)
+
+    def change(wb):
+        wb["メモ"].sheet_state = "hidden"
+        wb.move_sheet("メモ", -1)
+        wb.create_sheet("空")
+    write_book(cells, change=change)
+    capsys.readouterr()
+    assert h.main(["impact"]) == 0
+    out = capsys.readouterr().out
+    assert "シート 空: 足した" in out and "シートの並びが変わった" in out and "シート メモ: 隠した" in out
+
+
+def test_ways_to_write_the_answer(tmp_path, monkeypatch):
+    import datetime
+    monkeypatch.chdir(tmp_path)
+    write_book({"計!A1": 1})
+    book, v = h.Book(Path("book.xlsx")), {("計", 1, 1): 1200, ("計", 2, 1): datetime.datetime(2026, 1, 5)}
+    for good in ("計!A1 ＝ 1200", "計!A1 = 1,200", "計!A1 = 1190 +/- 10", "計!A2 = 2026/1/5", "計!A2 = 2026-01-05"):
+        assert h.run_test(good, v, book) is None, good
+    assert "数として読めない" in h.run_test("計!A1 = 1200（手計算）", v, book)
+    assert "数として読めない" in h.run_test("計!A1 <> 0（空でない）", v, book) and h.run_test("計!A1 <> #N/A", v, book) is None
+    assert "右を読めない" in h.run_test("計!A2 <> 2026/1/6（祝日）", v, book) and "右を読めない" in h.run_test("計!A9 <> 0（空でない）", v, book)
+    assert h.run_test("計!A2 <> 2026/1/6", v, book) is None and h.run_test('計!A1 <> "あ"', v, book) is None
+    assert h.run_test("計!A2 = 2026/1/6", v, book) and h.run_test("計!A2 = 2026/1/50", v, book)

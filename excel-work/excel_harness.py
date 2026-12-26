@@ -39,7 +39,7 @@ from pathlib import Path
 try:
     import openpyxl
     from openpyxl.formula import Tokenizer
-    from openpyxl.utils import column_index_from_string, get_column_letter
+    from openpyxl.utils import FORMULAE, column_index_from_string, get_column_letter
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 except ImportError:
     sys.exit("openpyxl 3.1 以上が要る。pip install -U openpyxl を実行する")
@@ -59,11 +59,18 @@ COTH ACOTH BITAND BITOR BITXOR BITLSHIFT BITRSHIFT GAMMA GAUSS PHI SKEW.P MODE.S
 CONFIDENCE.T T.DIST T.DIST.2T T.DIST.RT T.INV T.INV.2T T.TEST F.DIST F.DIST.RT F.INV F.INV.RT F.TEST CHISQ.DIST CHISQ.DIST.RT CHISQ.INV
 CHISQ.INV.RT CHISQ.TEST BINOM.DIST BINOM.INV NEGBINOM.DIST POISSON.DIST EXPON.DIST GAMMA.DIST GAMMA.INV GAMMALN.PRECISE BETA.DIST BETA.INV
 LOGNORM.DIST LOGNORM.INV WEIBULL.DIST HYPGEOM.DIST Z.TEST ERF.PRECISE ERFC.PRECISE QUARTILE.EXC PERCENTRANK.INC PERCENTRANK.EXC PDURATION
-RRI UNICHAR UNICODE ENCODEURL FORECAST.ETS""".split())
+RRI UNICHAR UNICODE ENCODEURL FORECAST.ETS FORECAST.ETS.CONFINT FORECAST.ETS.SEASONALITY FORECAST.ETS.STAT BINOM.DIST.RANGE ARRAYTOTEXT
+VALUETOTEXT IMAGE FILTERXML WEBSERVICE ISOMITTED IMCOSH IMCOT IMCSC IMCSCH IMSEC IMSECH IMSINH IMTAN""".split())
+NEEDS_XLWS = {"FILTER", "SORT"}      # _xlfn. に続けて _xlws. も要る関数
 # LibreOffice 24.2.7.2 で実際に計算させて、できなかった関数。IFERROR で包むとエラーも出ず、違う値になる
 OFFICE_CANNOT = set("""XLOOKUP XMATCH LET LAMBDA FILTER SORT SORTBY UNIQUE SEQUENCE RANDARRAY TEXTSPLIT TEXTBEFORE TEXTAFTER VSTACK HSTACK
 TOCOL TOROW WRAPROWS WRAPCOLS TAKE DROP CHOOSECOLS CHOOSEROWS EXPAND BYROW BYCOL MAP REDUCE SCAN MAKEARRAY
-ARRAYTOTEXT VALUETOTEXT GROUPBY PIVOTBY IMAGE PHONETIC REGEXTEST REGEXEXTRACT REGEXREPLACE TRIMRANGE PERCENTOF STOCKHISTORY""".split())
+ARRAYTOTEXT VALUETOTEXT GROUPBY PIVOTBY IMAGE PHONETIC REGEXTEST REGEXEXTRACT REGEXREPLACE TRIMRANGE PERCENTOF STOCKHISTORY
+BINOM.DIST.RANGE IMCOSH IMCOT IMCSC IMCSCH IMSEC IMSECH IMSINH IMTAN RTD CUBEVALUE CUBEMEMBER CUBESET CUBERANKEDMEMBER CUBESETCOUNT
+CUBEMEMBERPROPERTY CUBEKPIMEMBER DATESTRING NUMBERSTRING DBCS YEN BAHTTEXT SINGLE ANCHORARRAY""".split())
+ACROSS = re.compile(r"'[^'\[\]]*:[^'\[\]]*'!|[^\W\d]\w*:\w+!")      # シートをまたぐ範囲（'1月:3月'!A1）
+KNOWN = FORMULAE | NEEDS_PREFIX | OFFICE_CANNOT | set("""IFERROR SUMIFS COUNTIFS AVERAGEIF AVERAGEIFS NETWORKDAYS.INTL WORKDAY.INTL DATEDIF ASC JIS DOLLAR
+ERROR.TYPE ISO.CEILING LENB LEFTB MIDB RIGHTB FINDB SEARCHB REPLACEB GETPIVOTDATA""".split())
 UNTRACEABLE = {"INDIRECT", "OFFSET"}
 PARTIAL = {"INDEX", "OFFSET"}      # 書いてある範囲の一部か、よそだけを見る関数
 POSITION_ONLY = {"ROW", "COLUMN", "ROWS", "COLUMNS"}      # 場所だけを使い、中身は見ない関数
@@ -190,7 +197,8 @@ def parse_ref(text: str, home: str | None) -> Box | None:
     """「シート!A1:B2」「A:C」「3:5」「シート!*」を範囲にする。範囲でなければ None。"""
     text = text.strip()
     if text.endswith("!*"):
-        return (text[:-2].strip("'").replace("''", "'"), 1, 1, MAX_ROW, MAX_COL)
+        name = text[:-2]
+        return (name[1:-1].replace("''", "'") if name[:1] == name[-1:] == "'" else name, 1, 1, MAX_ROW, MAX_COL)
     m = REF.match(text)
     if not m:
         return None
@@ -222,8 +230,14 @@ def pattern(formula: str, row: int, col: int) -> str:
         cc = f"C{column_index_from_string(c.upper())}" if dc else f"C[{column_index_from_string(c.upper()) - col}]"
         return cc + (f"R{r}" if dr else f"R[{int(r) - row}]")
     try:
-        return "".join(re.sub(r"(\$?)\b([A-Za-z]{1,3})(\$?)(\d+)\b", rel, v) if (t, s) == ("OPERAND", "RANGE") else v
-                       for t, s, v in tokens(formula))
+        out = []
+        for t, s, v in tokens(formula):
+            if (t, s) == ("OPERAND", "RANGE"):
+                sheet, bang, ref = v.rpartition("!")      # シート名の「Q1」は番地ではない
+                if "[" not in ref:      # 表の列名の「Q1」も
+                    v = sheet + bang + re.sub(r"(\$?)\b([A-Za-z]{1,3})(\$?)(\d+)\b", rel, ref)
+            out.append(v)
+        return "".join(out)
     except Exception:
         return formula
 
@@ -238,6 +252,8 @@ class Book:
         except Exception as e:
             raise Stop(f"{path.name} を開けない: {e}") from e
         self.sheets = wb.sheetnames
+        self.hidden = [ws.title for ws in wb._sheets if ws.sheet_state != "visible"]
+        self.iterate = bool(wb.calculation and wb.calculation.iterate)      # 反復計算（循環をわざと使う設定）
         self.cells: dict[Cell, object] = {}
         self.formats: dict[Cell, str] = {}
         self.tables: dict[str, tuple] = {}      # 名前 → (範囲, 列名, 見出しの行数, 集計の行数)
@@ -245,11 +261,10 @@ class Book:
         self.rule_formulas: dict[tuple, list[str]] = {}
         self.names: dict[tuple, str] = {(None, k.lower()): same(v.attr_text) for k, v in wb.defined_names.items()}
         for ws in wb.worksheets:
-            for row in ws.iter_rows():
-                for c in row:
-                    if c.value not in (None, ""):
-                        self.cells[(ws.title, c.row, c.column)] = plain(c.value)
-                        self.formats[(ws.title, c.row, c.column)] = re.sub(r'[\\"]', "", c.number_format).lower()      # Excel は保存時に \\ や " を足すことがある
+            for (r, col), c in ws._cells.items():      # iter_rows は、離れた所に書式だけのセルがあると、間の空のセルを全部作って止まる
+                if c.value not in (None, ""):
+                    self.cells[(ws.title, r, col)] = plain(c.value)
+                    self.formats[(ws.title, r, col)] = re.sub(r'[\\"]', "", c.number_format).lower()      # Excel は保存時に \\ や " を足すことがある
             for t in ws.tables.values():
                 cols = [x.name.lower() for x in t.tableColumns] or [str(x.value).lower() for x in ws[t.ref][0]]
                 self.tables[t.displayName.lower()] = (parse_ref(t.ref, ws.title), cols, 1 if t.headerRowCount is None else t.headerRowCount,
@@ -266,6 +281,9 @@ class Book:
         self._rules_x14()
         self.formulas = {c: f for c, v in self.cells.items() if (f := formula_of(v))}
         self._graph = self._columns = None
+        self._on: dict[str, list[Cell]] = collections.defaultdict(list)
+        for c in self.cells:
+            self._on[c[0]].append(c)
 
     def fingerprint(self) -> str:
         return digest((sorted((c, repr(v), self.formats[c]) for c, v in self.cells.items()), sorted(map(repr, self.names.items())),
@@ -397,8 +415,11 @@ class Book:
                         firsts[-1] = firsts[-1] or (hit, max(1, box[1] + dr), max(1, box[2] + dc), max(1, box[3] + dr), max(1, box[4] + dc))
                         if (dr or dc) and not sure:
                             boxes.append(firsts[-1])
+                elif between := self._between(box[0]):
+                    if not soft():
+                        boxes += [(s, *box[1:]) for s in between]
                 else:
-                    odd.append(f"追えない（複数シートの範囲）: {v}" if ":" in box[0] else f"無いシート: {box[0]}")
+                    odd.append(f"無いシート: {box[0]}")
                 continue
             scope, _, name = v.rpartition("!")
             text = self.names.get((scope.strip("'") or home, name.lower()), self.names.get((None, name.lower())))
@@ -412,6 +433,15 @@ class Book:
                 boxes += b
                 odd += o
         return boxes, odd
+
+    def _between(self, ends: str) -> list[str]:
+        """「1月:3月」の間にあるシート（両端も含む）。どちらかが無ければ空。"""
+        lower = [s.lower() for s in self.sheets]
+        a, _, b = ends.lower().partition(":")
+        if a not in lower or b not in lower:
+            return []
+        i, j = sorted((lower.index(a), lower.index(b)))
+        return self.sheets[i:j + 1]
 
     def names_used(self, formula: str, home: str) -> dict[tuple, str]:
         """式が使う名前の定義（名前の中で使う名前も）。"""
@@ -520,9 +550,12 @@ class Book:
         return sorted(seen)
 
     def pick(self, boxes: list[Box]) -> list[Cell]:
-        whole = {b[0] for b in boxes if b[1:] == (1, 1, MAX_ROW, MAX_COL)}
-        rest = [b for b in boxes if b[0] not in whole]
-        return [c for c in self.cells if c[0] in whole or any(inside(c, b) for b in rest)]
+        out = []
+        for s in dict.fromkeys(b[0] for b in boxes):
+            here = [b for b in boxes if b[0] == s]
+            whole = any(b[1:] == (1, 1, MAX_ROW, MAX_COL) for b in here)
+            out += self._on.get(s, ()) if whole else [c for c in self._on.get(s, ()) if any(inside(c, b) for b in here)]
+        return out
 
 
 def digest(x) -> str:
@@ -656,10 +689,19 @@ def item_print(item: Item, book: Book) -> str:
                    sorted(map(repr, names.items())), sorted(rules.items()), item.macro_print))
 
 
+TEST = re.compile(r"((?:'(?:[^']|'')*'|[^'<>=])+?)\s*(<=|>=|<>|=|<|>)\s*(.+?)(?:\s*(?:±|\+/?-)\s*([\d.eE-]+))?")
+
+
+def read_test(text: str) -> tuple[Box, str, str, str | None] | None:
+    """「損益!B5 = 120 ± 0.01」を (左のセル, 記号, 右, 幅) にする。読めなければ None。"""
+    m = TEST.fullmatch(text if re.search("[<>=]", text) else text.replace("＝", "=", 1))
+    left = parse_ref(m[1], None) if m else None
+    return (left, m[2], m[3].strip(), m[4]) if left and left[0] and left[1:3] == left[3:5] else None
+
+
 def test_cells(item: Item) -> list[Cell]:
     """「確認」の左側のセル。"""
-    got = [parse_ref(re.split(r"<=|>=|<>|[=<>]", t)[0], None) for t in item.tests if not t.startswith("なし")]
-    return [b[:3] for b in got if b]
+    return [t[0][:3] for t in map(read_test, item.tests) if t]
 
 
 def source_print(item: Item, items: list[Item], book: Book) -> str:
@@ -768,7 +810,7 @@ class Project:
         now = Book(self.book_path) if self.book_path.exists() else None
         old = self.state.get("built")
         if now and old and now.fingerprint() != old:
-            base = Book(self.base())
+            base = self.base_book
             hand = name_changes(base, now)[:5] + show_changes(changes(base, now), 5)
             raise Stop(f"{self.state['book']} が .py を通さずに直されている。作り直すと消えるので止めた。\n  最後の合格版との違い: "
                        + "\n  ".join(hand or ["名前の定義など"]) + f"\nその変更を {self.source.name} に移し、{self.state['book']} を別の場所へ移してからやり直す"
@@ -816,6 +858,10 @@ class Project:
         n = next(v["n"] for v in reversed(self.state["versions"]) if v["kind"] != WIP)
         return self.book_at(n)
 
+    @functools.cached_property
+    def base_book(self) -> Book:
+        return Book(self.base())
+
     def save(self, message: str, kind: str, summary: list[str]) -> int:
         n = self.state["versions"][-1]["n"] + 1 if self.state["versions"] else 1
         files = {}
@@ -855,6 +901,10 @@ def name_changes(old: Book, new: Book) -> list[str]:
             + [f"入力規則 {k[0]}!{k[1]}: {short(old.rules.get(k), 120)} → {short(new.rules.get(k), 120)}" for k in
                sorted(old.rules.keys() | new.rules.keys()) if old.rules.get(k) != new.rules.get(k)]
             + [f"表 {k}: 範囲か列が変わった" for k in sorted(old.tables.keys() | new.tables.keys()) if old.tables.get(k) != new.tables.get(k)]
+            + [f"シート {s}: {'足した' if s in new.sheets else '消えた'}" for s in [*new.sheets, *old.sheets] if (s in new.sheets) != (s in old.sheets)]
+            + [f"反復計算（循環を許す設定）: {'有効にした' if new.iterate else '無効にした'}"] * (old.iterate != new.iterate)
+            + ["シートの並びが変わった"] * ([s for s in old.sheets if s in new.sheets] != [s for s in new.sheets if s in old.sheets])
+            + [f"シート {s}: {'隠した' if s in new.hidden else '表示した'}" for s in new.sheets if s in old.sheets and (s in new.hidden) != (s in old.hidden)]
             + [f"{k}の数: {a[k]} → {b[k]}" for a, b in [(parts(old.path), parts(new.path))] for k in a if a[k] != b[k] and k not in ("入力規則", "表")])
 
 
@@ -882,7 +932,7 @@ def review_items(p: Project, items: list[Item], book: Book) -> list[Item]:
 
 def impact(p: Project, book: Book, items: list[Item]) -> tuple[dict, dict, list[Item], list[Item], list[str]]:
     """(変わったセル, 影響を受ける式, 見直す項目, 結果が変わりうる項目, 変わった名前・入力規則・表・部品の数)"""
-    old = Book(p.base())
+    old = p.base_book
     ch = changes(old, book)
     named = {k for k in old.names.keys() | book.names.keys() if old.names.get(k) != book.names.get(k)}
     users = {c for b in (old, book) for c, f in b.formulas.items() if named and named & b.names_used(f, c[0]).keys()}
@@ -890,6 +940,8 @@ def impact(p: Project, book: Book, items: list[Item]) -> tuple[dict, dict, list[
     if grown:
         rx = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, grown)) + r")(?!\w)", re.I)
         users |= {c for b in (old, book) for c, f in b.formulas.items() if rx.search(f) or any(rx.search(v) for v in b.names_used(f, c[0]).values())}
+    if old.sheets != book.sheets:      # 並びが変わると、またぐ範囲に入るシートが変わる
+        users |= {c for b in (old, book) for c, f in b.formulas.items() if ACROSS.search(f) or any(map(ACROSS.search, b.names_used(f, c[0]).values()))}
     dep = {**old.dependents(set(ch) | users), **book.dependents(set(ch) | users), **dict.fromkeys(users)}
     dep = {c: v for c, v in dep.items() if c in book.formulas and c not in ch}
     must = review_items(p, items, book)
@@ -904,24 +956,44 @@ def uncalculated(path: Path) -> int:
                    for m in re.finditer(rb"<c ([^>]*)><f(?:[^>]*/>|[^>]*>[^<]*</f>)(?:<v ?/>|<v></v>)?</c>", z.read(n)))
 
 
+def not_yet_calculated(path: Path) -> bool:
+    """XlsxWriter が書いたままか。計算していない式に 0 を入れ、「開いたら全部計算し直す」の印を付ける（Excel が保存すると印も calcId も変わる）。"""
+    with zipfile.ZipFile(path) as z:
+        got = re.search(rb"<calcPr[^>]*>", z.read("xl/workbook.xml")) if "xl/workbook.xml" in z.namelist() else None
+    return bool(got and b'calcId="124519"' in got[0] and re.search(rb'fullCalcOnLoad="(?:1|true)"', got[0]))
+
+
+def find_office() -> str | None:
+    usual = [Path(os.environ.get(k, "")) / "LibreOffice/program/soffice.exe" for k in ("ProgramFiles", "ProgramFiles(x86)") if os.environ.get(k)]
+    usual.append(Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"))
+    return shutil.which("soffice") or shutil.which("libreoffice") or next((str(x) for x in usual if x.exists()), None)
+
+
 def values(p: Project, book: Book) -> tuple[dict[Cell, object] | None, str]:
     """計算結果。Excel が保存した値があればそれを、無ければ LibreOffice で計算する。どちらも無ければ None。"""
     def read(path: Path):
         wb = openpyxl.load_workbook(path, data_only=True)
-        got = {(ws.title, c.row, c.column): c.value for ws in wb.worksheets for row in ws.iter_rows() for c in row if c.value is not None}
+        got = {(ws.title, r, col): c.value for ws in wb.worksheets for (r, col), c in ws._cells.items() if c.value is not None}
         wb.close()
         return got
-    if not uncalculated(p.book_path):
+    missing = uncalculated(p.book_path)
+    if not missing and not (book.formulas and not_yet_calculated(p.book_path)):
         with zipfile.ZipFile(p.book_path) as z:
             by = b"LibreOffice" in z.read("docProps/app.xml") if "docProps/app.xml" in z.namelist() else False
         return read(p.book_path), "ブックに保存されていた" + ("LibreOffice の" if by else "") + "計算結果"
-    office = shutil.which("soffice") or shutil.which("libreoffice")
+    office = find_office()
     if not office:
         return None, "計算結果が無い。本人が Excel で開いて上書き保存してから、もう一度 check する"
     try:
         with tempfile.TemporaryDirectory() as tmp:
+            source = p.book_path
+            if missing < len(book.formulas):      # 入っている値を LibreOffice が信じて計算を飛ばすので、値を落とした写しを渡す
+                source = Path(tmp) / p.book_path.name
+                wb = openpyxl.load_workbook(p.book_path)
+                wb.save(source)
+                wb.close()
             subprocess.run([office, f"-env:UserInstallation={(Path(tmp) / 'lo').as_uri()}", "--headless", "--convert-to", "xlsx",
-                            "--outdir", str(Path(tmp) / "out"), str(p.book_path)], capture_output=True, timeout=600)
+                            "--outdir", str(Path(tmp) / "out"), str(source)], capture_output=True, timeout=600)
             out = Path(tmp) / "out" / (p.book_path.stem + ".xlsx")
             if uncalculated(out):
                 return None, "LibreOffice が計算しなかった式がある。Excel で開いて上書き保存してから、もう一度 check する"
@@ -935,11 +1007,11 @@ def unknown_to_office(book: Book) -> set[Cell]:
     rx = re.compile(r"(?<![\w.])(?:_xlfn\.)?(?:_xlws\.)?(?:" + "|".join(OFFICE_CANNOT) + r")\(", re.I)
 
     def uses(f):
-        return any(t == "FUNC" and rx.match(v) for t, _, v in tokens(f))
+        return any(t == "FUNC" and rx.match(v) or (t, s) == ("OPERAND", "RANGE") and ACROSS.match(v) and v[0] == "'" for t, s, v in tokens(f))
     start = set()
     for c, f in book.formulas.items():
         try:
-            if uses(f) or any(rx.search(v) for v in book.names_used(f, c[0]).values()):
+            if uses(f) or any(rx.search(v) or uses("=" + v) for v in book.names_used(f, c[0]).values()):
                 start.add(c)
         except Exception:      # 読み取れない式は check が別に知らせる
             pass
@@ -948,42 +1020,47 @@ def unknown_to_office(book: Book) -> set[Cell]:
 
 def run_test(text: str, vals: dict[Cell, object], book: Book) -> str | None:
     """「損益!B5 = 120 ± 0.01」。合えば None、違えば理由。"""
-    m = re.fullmatch(r"(.+?)\s*(<=|>=|<>|=|<|>)\s*(.+?)(?:\s*(?:±|\+-)\s*([\d.eE-]+))?", text)
-    left = parse_ref(m[1], None) if m else None
-    if not left or not left[0] or left[1:3] != left[3:5]:
+    if not (got := read_test(text)):
         return "書き方が違う（例: 損益!B5 = 120 ± 0.01）"
+    left, sign, side, width = got
 
     def value(box):
         return vals.get(box[:3], 0 if box[:3] not in book.cells else None)
     if left[0] not in book.sheets:
         return f"シート {left[0]} が無い"
-    a, right = vals.get(left[:3]), parse_ref(m[3], None)
+    a, right = vals.get(left[:3]), parse_ref(side, None)
     if right and right[0] in book.sheets and right[1:3] == right[3:5]:
         b = value(right)
-    elif isinstance(a, str) or m[3].strip().startswith('"'):
-        b = m[3].strip().strip('"')      # 文字どうしは文字のまま比べる（001 と 1 は違う）
+    elif isinstance(a, str) or side.startswith('"'):
+        b = side.strip('"')      # 文字どうしは文字のまま比べる（001 と 1 は違う）
+    elif isinstance(a, datetime.date) and (d := re.match(r"(\d{4})/(\d{1,2})/(\d{1,2})(?!\d)", side)):
+        b = f"{d[1]}-{int(d[2]):02d}-{int(d[3]):02d}" + side[d.end():]      # 2026/1/5 とも書ける
     else:
-        b = m[3].strip()
+        b = side
         try:
             b = float(b.rstrip("%").replace(",", "")) / (100 if b.endswith("%") else 1)
         except ValueError:
-            pass
+            if isinstance(a, (int, float)) and not isinstance(a, bool) and not (sign == "<>" and b in ERRORS):
+                return f"「{short(b)}」を数として読めない（説明は「- 内容:」に書く）。今の値は {short(a)}"
+    if sign == "<>" and isinstance(b, str) and not side.startswith('"') and b not in ERRORS and not right and not re.fullmatch(r"\d{4}-\d\d-\d\d( [\d:]+)?|TRUE|FALSE", b):
+        return f"「<> {short(b)}」の右を読めない（説明は「- 内容:」に書く。文字と比べるなら \"…\" で囲む）"      # 読めないまま比べると、必ず違うので合格になる
     a, b = ({True: "TRUE", False: "FALSE"}[x] if isinstance(x, bool) else x.isoformat().removesuffix("T00:00:00").replace("T", " ") if isinstance(x, datetime.date) else x for x in (a, b))
     num = all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (a, b))
-    tol = float(m[4]) if m[4] else 1e-9 * max(1, abs(b)) if num else 0
+    tol = float(width) if width else 1e-9 * max(1, abs(b)) if num else 0
     if not num:
         a, b = ("" if a is None else str(a)), str(b)
-        ok = {"=": a == b, "<>": a != b}.get(m[2])
+        ok = {"=": a == b, "<>": a != b}.get(sign)
         if ok is None:
             return f"大小を比べられない（今の値: {short(a)}）"
     else:
-        ok = {"=": abs(a - b) <= tol, "<>": abs(a - b) > tol, "<": a < b, ">": a > b, "<=": a <= b + tol, ">=": a >= b - tol}[m[2]]
+        ok = {"=": abs(a - b) <= tol, "<>": abs(a - b) > tol, "<": a < b, ">": a > b, "<=": a <= b + tol, ">=": a >= b - tol}[sign]
     return None if ok else f"今の値は {short(a) or '（空）'}"
 
 
 def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = None) -> tuple[list[str], list[str], list[str]]:
     """(NG, 未検証, 注意)"""
     ng, un, warn = [], [], []
+    old = p.base_book
 
     def some(cells, n=5):
         cells = sorted(cells)
@@ -1017,21 +1094,28 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         warn.append(f"もとになる項目の文章が変わった: {'、'.join(f'{i.id} {i.title}' for i in below)}。説明や決まりが今も合うかを見て confirm する")
     # 式
     odd: dict[str, list[Cell]] = collections.defaultdict(list)
+    strange: dict[str, list[Cell]] = collections.defaultdict(list)
     for c, f in book.formulas.items():
         for o in book.refs(c)[1]:
             odd[o].append(c)
         try:
-            used = {v[:-1].upper() for t, s, v in tokens(f) if (t, s) == ("FUNC", "OPEN")}
+            used = {v[:-1].rpartition(":")[2].upper() for t, s, v in tokens(f) if (t, s) == ("FUNC", "OPEN")}
         except Exception:
             used = set()
-        for name in used & NEEDS_PREFIX:
-            odd[f"{name} に _xlfn. が付いていない（Excel で #NAME? になる）"].append(c)
+        for name in used & (NEEDS_PREFIX | {"_XLFN." + n for n in NEEDS_XLWS}):
+            bare = name.replace("_XLFN.", "")
+            odd[f"{bare} に _xlfn.{'_xlws.' if bare in NEEDS_XLWS else ''} が付いていない（Excel で #NAME? になる）"].append(c)
+        for name in {n.replace("_XLFN.", "").replace("_XLWS.", "") for n in used} - KNOWN:
+            if not re.search(r"\b(?:LET|LAMBDA)\(", f, re.I) and (None, name.lower()) not in book.names:
+                strange[name].append(c)
         if f.count("(") != f.count(")") and '"' not in f:
             odd["かっこの数が合わない"].append(c)
         if len(f) > 8192:
             odd["式が長すぎる（8192文字まで）"].append(c)
     for o, cells in sorted(odd.items()):
         (warn if o.startswith("追えない") else ng).append(f"{o}: {some(cells)}")
+    for name, cells in sorted(strange.items()):
+        warn.append(f"Excel の標準に無い関数 {name}（追加機能か、つづりの間違い）。ここでは計算できず、IFERROR で包むと代わりの値になる: {some(cells)}")
     for k in book.rules:
         boxes, bad = book.rule_refs(k)
         for o in bad:
@@ -1040,8 +1124,17 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             ng.append(f"入力規則 {k[0]}!{k[1]}: 候補の範囲 {'、'.join(map(box_text, boxes))} が空")
     if broken := [k[1] for k, v in book.names.items() if "#REF!" in v]:
         warn.append(f"壊れた名前の定義: {'、'.join(broken[:5])}")
+    if book.iterate and not old.iterate:      # AI が NG を消すために付けると、うっかり作った循環が隠れる
+        text = "反復計算（循環を許す設定）を新しく有効にしている"
+        if removed_ok:
+            warn.append(f"{text}（わざと: {removed_ok}）")
+        else:
+            ng.append(f'{text}。無効に戻す（本人がよいと言ったときだけ --removed-ok "その言葉"）')
     if loops := book.loops():
-        ng.append(f"循環参照: {some(loops)}")
+        if book.iterate and (old.iterate or removed_ok):
+            warn.append(f"循環参照（ブックで反復計算が有効。値が落ち着くかを Excel で確かめる）: {some(loops)}")
+        else:
+            ng.append(f"循環参照: {some(loops)}")
     elif any("OFFSET(" in f or "INDEX(" in f for f in book.formulas.values()) and (maybe := book.loops(sure=False)):
         warn.append(f"OFFSET・INDEX が自分を含む範囲を指している（循環でないかを Excel で確かめる）: {some(maybe)}")
     odd_one = []
@@ -1055,7 +1148,6 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     if odd_one:
         warn.append(f"上下と違う式か、式の列に直接入れた数値: {some(odd_one)}")
     # 前の合格版と比べて失われたもの
-    old = Book(p.base())
     ch = changes(old, book)
     before, after = parts(p.base()), parts(p.book_path)
     lost = [f"{k} {before[k]}→{after[k]}" for k in before if after[k] < before[k]]
@@ -1107,13 +1199,14 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         else:
             blind = unknown_to_office(book) if "LibreOffice" in how else set()
             if blind:
-                un.append(f"LibreOffice が計算できない関数を使う式と、その影響先 {len(blind)} 個: {some(blind)}。INDEX+MATCH や SUMIFS などに書き換えるか、"
+                un.append(f"LibreOffice が計算できない関数か、引用符の付いたシートをまたぐ範囲（'1月:3月'!A1）を使う式と、その影響先 {len(blind)} 個: {some(blind)}。INDEX+MATCH や SUMIFS、シートごとの足し算などに書き換えるか、"
                           "本人が Excel で開いて上書き保存してから、もう一度 check する")
             for i, t in tests:
-                if any(b and b[:3] in blind for b in (parse_ref(x, None) for x in re.split(r"[<>=]+|±|\+-", t))):
+                parsed = read_test(t)
+                if parsed and any(b and b[:3] in blind for b in (parsed[0], parse_ref(parsed[2], None))):
                     un.append(f"{i.id} の確認「{t}」: LibreOffice では計算できない")
                 elif why := run_test(t, vals, book):
-                    cell = parse_ref(re.split(r"<=|>=|<>|[=<>]", t)[0], None)
+                    cell = parsed and parsed[0]
                     up = {c for c in book.upstream([cell[:3]]) if c in ch} if cell else set()
                     only = up and cell[:3] not in ch and all(any(inside(c, b) for x in items for b in x.inputs) for c in up)
                     ng.append(f"{i.id} の確認が合わない「{t}」: {why}（{how}）" + ("。前の合格版から変わったのは「入力」の値だけ。"
@@ -1222,8 +1315,8 @@ def init(root: Path, name: str, py: str | None) -> int:
         book = p.build()
         if not (root / SPEC).exists():
             rows = [f"# {name} の設計書\n", "## 決まり", "- （本人に直されたこと・守る約束を1行ずつ）\n"]
-            for n, s in enumerate(book.sheets, 1):
-                ref = f"'{s}'!*" if re.search(r"[\s,、'!()-]", s) else f"{s}!*"
+            for n, s in enumerate((s for s in book.sheets if book.pick([(s, 1, 1, MAX_ROW, MAX_COL)])), 1):      # 空のシートとグラフだけのシートは、受け持つセルが無い
+                ref = "'" + s.replace("'", "''") + "'!*" if re.search(r"[\s,、'!()<>=-]", s) else f"{s}!*"
                 rows += [f"## R{n} {s}", f"- 範囲: {ref}", "- 内容: （このシートが何を計算し、誰がどう使うか）\n"]
             rows += ["<!-- 書き方: 範囲＝この項目が受け持つセル（シート!* でシート全体）。入力＝値が日々変わってよいセル（変わっても見直しを求めない）。エラー可＝#N/A などが出てよいセル。マクロ＝vba_名前.txt。",
                      "     確認＝答えの分かっている値（例「- 確認: 損益!B5 = 120 ± 0.01」）。1つのシートを複数の項目に分けてよい。 -->\n"]
