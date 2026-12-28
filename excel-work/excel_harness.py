@@ -127,10 +127,35 @@ class Stop(Exception):
 
 
 # ---- Excel を読む -----------------------------------------------------------
+def within(cells: dict, m) -> list[tuple]:
+    """範囲 m の中にある (行, 列)。範囲とセルの、少ないほうを回る。"""
+    if (m.max_row - m.min_row + 1) * (m.max_col - m.min_col + 1) < len(cells):
+        return [k for k in m.cells if k in cells]
+    return [k for k in cells if m.min_row <= k[0] <= m.max_row and m.min_col <= k[1] <= m.max_col]
+
+
 def bind_merged_cells(self):
     """openpyxl は、結合の左上以外の値を読むときに捨てる。Excel では隠れて見えないだけで、式からは使われるので残す。"""
     if self.parser.merged_cells:
         self.ws.merged_cells = MultiCellRange([CellRange(m.ref) for m in self.parser.merged_cells.mergeCell])
+
+
+def bind_hyperlinks(self, inner=WorksheetReader.bind_hyperlinks):
+    """openpyxl は、空のセルのリンクを読むとリンク先の文字を値に入れる。結合の範囲に付いたリンクで、隠れたセルに文字が増えないようにする。"""
+    cells = self.ws._cells
+    full = {k for k, c in cells.items() if c.value is not None}
+    inner(self)
+    for m in self.ws.merged_cells.ranges:
+        for k in within(cells, m):
+            if k != (m.min_row, m.min_col) and cells[k]._hyperlink:      # リンクは左上のセルにだけ付ける（元の openpyxl と同じ）
+                top = self.ws.cell(m.min_row, m.min_col)
+                top.hyperlink = top._hyperlink or cells[k]._hyperlink
+                cells[k]._hyperlink = None
+                if k not in full:
+                    cells[k]._value, cells[k].data_type = None, "n"
+    for k, c in cells.items():
+        if k not in full and c._hyperlink:
+            c._value, c.data_type = "", "n"      # None だと、保存するときリンクごと落ちる
 
 
 def unmerge_cells(self, range_string=None, start_row=None, start_column=None, end_row=None, end_column=None):
@@ -139,11 +164,13 @@ def unmerge_cells(self, range_string=None, start_row=None, start_column=None, en
     if cr.coord not in self.merged_cells:
         raise ValueError(f"Cell range {cr.coord} is not merged")
     self.merged_cells.remove(cr)
-    for k in [k for k, c in self._cells.items() if isinstance(c, MergedCell) and cr.min_row <= k[0] <= cr.max_row and cr.min_col <= k[1] <= cr.max_col]:
-        del self._cells[k]
+    for k in within(self._cells, cr):
+        if isinstance(self._cells[k], MergedCell):
+            del self._cells[k]
 
 
-WorksheetReader.bind_merged_cells, Worksheet.unmerge_cells = bind_merged_cells, unmerge_cells      # このファイルを import したコードでも効く
+# このファイルを import したコードでも効く
+WorksheetReader.bind_merged_cells, WorksheetReader.bind_hyperlinks, Worksheet.unmerge_cells = bind_merged_cells, bind_hyperlinks, unmerge_cells
 
 
 def plain(v):
@@ -295,9 +322,7 @@ class Book:
                     self.cells[(ws.title, r, col)] = plain(c.value)
                     self.formats[(ws.title, r, col)] = re.sub(r'[\\"]', "", c.number_format).lower()      # Excel は保存時に \\ や " を足すことがある
             for m in ws.merged_cells.ranges:
-                small = (m.max_row - m.min_row + 1) * (m.max_col - m.min_col + 1) < len(ws._cells)
-                self.under += [c for r, col in (m.cells if small else ws._cells) if m.min_row <= r <= m.max_row and m.min_col <= col <= m.max_col
-                               and (r, col) != (m.min_row, m.min_col) and (c := (ws.title, r, col)) in self.cells]
+                self.under += [c for k in within(ws._cells, m) if k != (m.min_row, m.min_col) and (c := (ws.title, *k)) in self.cells]
             for t in ws.tables.values():
                 cols = [x.name.lower() for x in t.tableColumns] or [str(x.value).lower() for x in ws[t.ref][0]]
                 self.tables[t.displayName.lower()] = (parse_ref(t.ref, ws.title), cols, 1 if t.headerRowCount is None else t.headerRowCount,
@@ -1234,8 +1259,9 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         def shape(b, c):
             return c[0], pattern(b.formulas[c], c[1], c[2]) if c in b.formulas else repr(b.cells[c])
         fewer = collections.Counter(shape(old, c) for c in old.cells) - collections.Counter(shape(book, c) for c in book.cells)
+        still = {c for c in book.under if old.cells.get(c) == book.cells[c]}
         # 行を足すと番地がずれ、元の番地に別の値が入る。そこは、同じ値がシートから減ったかで見る
-        if gone := [c for c in old.under if c not in book.cells or shape(book, c) != shape(old, c) and shape(old, c) in fewer]:
+        if gone := [c for c in old.under if c not in book.cells or c not in still and shape(old, c) in fewer]:
             lost.append(f"結合の下に隠れていた値 {len(old.under)}→{len(book.under)}（{some(gone, 3)}。見えないが式からは使われる。{KEEP_UNDER.format(stem=Path(__file__).stem)}）")
     elif len(book.under) > len(old.under):
         warn.append(f"結合の下に隠れた値が増えた {len(old.under)}→{len(book.under)}（見えないが式からは使われる）: {some([c for c in book.under if c not in old.under] or book.under, 3)}")

@@ -1091,15 +1091,16 @@ ADD_ROWS = "ws = wb.active; ws.unmerge_cells('A5:B5'); ws.insert_rows(3); ws.%s(
 
 @needs_office
 @pytest.mark.parametrize("first, again, lost", [("", "merge_cells", True), ("import excel_harness\n", "merge_cells", True), ("import excel_harness\n", "merged_cells.add", False)])
-def test_adding_rows_above_a_merge(tmp_path, monkeypatch, capsys, first, again, lost):
-    """行がずれると、元の番地 B5 には別の値（元の B4）が入る。それでも、99 が消えたことに気づく。"""
+@pytest.mark.parametrize("above", [40, 99])
+def test_adding_rows_above_a_merge(tmp_path, monkeypatch, capsys, first, again, lost, above):
+    """行がずれると、元の番地 B5 には元の B4 の値が入る（隠れた値と同じ 99 のこともある）。それでも、99 が消えたことに気づく。"""
     monkeypatch.chdir(tmp_path)
     shutil.copy(h.__file__, tmp_path)
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "表"
     for i in range(1, 5):
-        ws.append([f"品{i}", i * 10])
+        ws.append([f"品{i}", i * 10 if i < 4 else above])
     ws["A5"], ws["B5"] = "計", 99
     ws.merged_cells.add("A5:B5")
     wb.create_sheet("集計")["A1"] = "=SUM(表!B:B)"
@@ -1139,3 +1140,40 @@ def test_new_value_under_a_merge_is_a_warning(merged, capsys):
     by_ai("import excel_harness\n", "wb.active.merged_cells.add('A5:B5'); wb.active['B5'] = 12345")
     h.main(["check"])
     assert "結合の下に隠れた値が増えた 1→2（見えないが式からは使われる）: 表!B5" in capsys.readouterr().out
+
+
+@needs_office
+def test_link_on_a_merge_adds_no_text(tmp_path, monkeypatch, capsys):
+    """リンクの範囲が結合の範囲で書かれていると、隠れたセルにリンク先の文字が入り、COUNTA などが変わる。空のセルのリンクも同じ。"""
+    from openpyxl.worksheet.hyperlink import Hyperlink
+    monkeypatch.chdir(tmp_path)
+    shutil.copy(h.__file__, tmp_path)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "表"
+    ws["A1"], ws["B1"], ws["D1"], ws["A3"] = "会社", 5, "=COUNTA(A1:C3)", "消す"
+    ws["C1"].number_format = "0.00"      # 書式だけのセル
+    ws.merged_cells.add("A1:C1")
+    ws["A1"].hyperlink = "https://example.com/"
+    ws["A3"].hyperlink = Hyperlink(ref="A3", location="表!A1")
+    wb.save("plain.xlsx")
+    with zipfile.ZipFile("plain.xlsx") as a, zipfile.ZipFile("book.xlsx", "w") as b:
+        for n in a.namelist():
+            x = a.read(n)
+            if n == "xl/worksheets/sheet1.xml":
+                x = x.replace(b'<hyperlink ref="A1"', b'<hyperlink ref="A1:C1"')
+                x, done = re.subn(rb'<c r="A3".*?</c>', b'<c r="A3"/>', x)
+                assert done == 1 and b'ref="A1:C1"' in x
+            b.writestr(n, x)
+    want = {("表", 1, 1): "会社", ("表", 1, 2): 5, ("表", 1, 4): "=COUNTA(A1:C3)"}
+    assert h.Book(Path("book.xlsx")).cells == want
+    assert h.main(["init", "book.xlsx"]) == 0
+    by_ai("import excel_harness\n", "wb.active['A5'] = 'メモ'")
+    with zipfile.ZipFile("book.xlsx") as z:
+        body = z.read("xl/worksheets/sheet1.xml")
+    assert b"example.com" not in body and body.count(b"<hyperlink ") == 2 and b'ref="A3"' in body
+    assert h.Book(Path("book.xlsx")).cells == {**want, ("表", 5, 1): "メモ"}
+    by_ai()      # 普通の openpyxl だと、空のセルのリンク先が値になる。変わったセルとして見える
+    capsys.readouterr()
+    h.main(["impact"])
+    assert "表!A3: （空） → " in capsys.readouterr().out
