@@ -1689,7 +1689,7 @@ def sheet_xml(name="book.xlsx"):
 @needs_office
 @pytest.mark.parametrize("cells, want, mark", [
     ((SPILL,), "スピルの式が、決まった範囲だけの配列の式になった", 'cm="1"'),
-    ((EMPTY, '<c r="E1"><f>COUNTA(A1:B3)</f></c>'), "空の文字", "<t></t>|<t/>|<t />"),
+    ((EMPTY, '<c r="E1"><f>COUNTA(A1:B3)</f></c>'), "が入ったセルが全部、空のセルになった", "<t></t>|<t/>|<t />"),
     ((YOMI, '<c r="E1"><f>PHONETIC(A1)</f></c>'), "ふりがなが消えた", '<rPh sb="1" eb="2"><t>キョウ</t></rPh><phoneticPr fontId="0" type="Hiragana"'),
 ])
 def test_things_openpyxl_drops_are_ng_and_kept_by_import(tmp_path, monkeypatch, capsys, cells, want, mark):
@@ -1741,3 +1741,83 @@ def test_empty_text_matters_only_when_a_formula_sees_it(tmp_path, monkeypatch, f
     raw_book("new.xlsx", '<c r="B1"/>', f'<c r="E1"><f>{formula}</f></c>')
     got = h.lost_marks(h.Book(Path("old.xlsx")), h.Book(Path("new.xlsx")))
     assert [cells for _, cells, _ in got] == ([[("表", 1, 2)]] if want else [])
+
+
+@pytest.mark.parametrize("new, want", [
+    (["x", None, 1, "y"], ["表!B1"]),                       # 普通に保存した
+    ([None, "x", None, 1, "y"], ["表!B1"]),                 # 左に列も足した
+    ([], []),                                               # 行ごと消した
+    (["新しい", None, 2, "z"], []),                         # 値を入れ替えた
+    (["x", 7, 1, "y"], []),                                 # 値を入れた
+    (["x", "=C1*2", 1, "y"], []),                           # 式を入れた
+])
+def test_empty_text_replaced_or_deleted_is_not_a_loss(tmp_path, monkeypatch, new, want):
+    monkeypatch.chdir(tmp_path)
+    wb = sheet([["x", 5, 1, "y"], [], ["=COUNTA(A1:E1)"]])
+    wb.active["B1"]._value, wb.active["B1"].data_type = h.Kept(""), "s"
+    wb.save("old.xlsx")
+    sheet([new, [], ["=COUNTA(A1:E1)"]]).save("new.xlsx")
+    old = h.Book(Path("old.xlsx"))
+    assert old.blanks == [("表", 1, 2)]
+    assert [h.a1(c) for _, cells, _ in h.lost_marks(old, h.Book(Path("new.xlsx"))) for c in cells] == want
+
+
+def spill_book(name, spills, arrays):
+    from openpyxl.worksheet.formula import ArrayFormula
+    wb = sheet([[1], [2], [1]])
+    for at, f in [*spills, *arrays]:
+        wb.active[at] = ArrayFormula(at, f)
+        wb.active[at].value.spill = (at, f) in spills
+    wb.save(name)
+    return h.Book(Path(name))
+
+
+@pytest.mark.parametrize("old, new, want", [
+    (([("D3", "=UNIQUE(A1:A3)")], [("D2", "=SUM(A1:A3*2)")]), ([("D4", "=UNIQUE(A1:A3)")], [("D3", "=SUM(A1:A3*2)")]), []),      # 1行足した
+    (([("D1", "=UNIQUE(A1:A3)")], [("F1", "=UNIQUE(A1:A3)")]), ([("D1", "=UNIQUE(A1:A3)")], [("F1", "=UNIQUE(A1:A3)")]), []),      # 同じ式の、昔からの配列の式
+    (([("D3", "=UNIQUE(A1:A3)")], [("D2", "=SUM(A1:A3*2)")]), ([], [("D4", "=UNIQUE(A1:A3)"), ("D3", "=SUM(A1:A3*2)")]), ["表!D4"]),
+    (([("D3", "=UNIQUE(A1:A3)")], []), ([], []), []),      # 式ごと消した。変わったセルとして見える
+])
+def test_old_array_formulas_are_not_lost_spills(tmp_path, monkeypatch, old, new, want):
+    monkeypatch.chdir(tmp_path)
+    assert [h.a1(c) for _, cells, _ in h.lost_marks(spill_book("old.xlsx", *old), spill_book("new.xlsx", *new)) for c in cells] == want
+
+
+def test_write_only_and_rich_text_keep_the_marks(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    raw_book("book.xlsx", SPILL)
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet("表")
+    for row in openpyxl.load_workbook("book.xlsx").active.values:
+        ws.append(row)
+    wb.save("copy.xlsx")
+    xml, names = sheet_xml("copy.xlsx")
+    assert 'cm="1"' in xml and "xl/metadata.xml" in names
+    # 共有文字列で書かれたブックを rich_text=True で開く
+    raw_book("plain2.xlsx", '<c r="A1" t="s"><v>0</v></c>', '<c r="B1" t="s"><v>1</v></c>')
+    with zipfile.ZipFile("plain2.xlsx") as a, zipfile.ZipFile("shared.xlsx", "w") as b:
+        for n in a.namelist():
+            x = a.read(n).decode("utf-8") if n.endswith((".xml", ".rels")) else a.read(n)
+            if n == "[Content_Types].xml":
+                x = x.replace("</Types>", '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>')
+            b.writestr(n, x)
+        b.writestr("xl/sharedStrings.xml", '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></si><si><t></t></si></sst>')
+    for rich in (False, True):
+        openpyxl.load_workbook("shared.xlsx", rich_text=rich).save("again.xlsx")
+        got = h.Book(Path("again.xlsx"))
+        assert got.blanks == [("表", 1, 2)] and dict(got.ruby) == {"東京": [("表", 1, 1)]}, rich
+
+
+def test_formula_cell_marked_as_inline_text_opens(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    raw_book("book.xlsx", '<c r="E1" t="inlineStr"><f>A2&amp;"x"</f></c>')
+    assert openpyxl.load_workbook("book.xlsx").active["E1"].value == '=A2&"x"'
+
+
+@needs_office
+def test_results_of_formulas_that_see_empty_text_are_told(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    raw_book("book.xlsx", EMPTY, '<c r="E1"><f>COUNTA(A1:B3)</f></c>')
+    assert h.main(["init", "book.xlsx"]) == 0
+    h.main(["check"])
+    assert '空の文字（""）が入ったセルを見ている式 1 個: 表!E1。LibreOffice は空のセルとして計算する' in capsys.readouterr().out

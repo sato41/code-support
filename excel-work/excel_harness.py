@@ -50,6 +50,7 @@ try:
     import openpyxl.worksheet._writer as sheet_writer
     from openpyxl.cell.cell import Cell as XlCell
     from openpyxl.cell.cell import MergedCell
+    from openpyxl.cell.rich_text import CellRichText
     from openpyxl.cell.text import Text
     from openpyxl.formula import Tokenizer
     from openpyxl.utils import FORMULAE, column_index_from_string, get_column_letter
@@ -228,13 +229,25 @@ def read_string_table(source) -> list[str]:
     return out
 
 
+def read_rich_text(source) -> list:
+    """rich_text=True で開いたとき。中身は元の openpyxl と同じ。"""
+    out = []
+    for _, node in iterparse(source):
+        if node.tag.endswith("}si"):
+            x = CellRichText.from_tree(node)
+            x = "" if len(x) == 0 else x[0] if len(x) == 1 and isinstance(x[0], str) else x
+            out.append(kept_text(node, x) if isinstance(x, str) else x)
+            node.clear()
+    return out
+
+
 def parse_cell(self, element, inner=WorkSheetParser.parse_cell):
     got = inner(self, element)
     v = got["value"]
     if isinstance(v, ArrayFormula) and element.get("cm", "0") != "0":
         v.spill = True
-    elif type(v) is str and element.get("t") == "inlineStr":
-        got["value"] = kept_text(next(x for x in element if x.tag.endswith("}is")), v)
+    elif type(v) is str and got["data_type"] == "s" and (node := next((x for x in element if x.tag.endswith("}is")), None)) is not None:
+        got["value"] = kept_text(node, v)
     return got
 
 
@@ -280,9 +293,10 @@ class SpillPart:
 
 
 def write_worksheets(self, inner=ExcelWriter._write_worksheets):
-    self.workbook.has_spill = False
+    if not self.workbook.write_only:      # write_only のブックは、値を足したときにもうセルを書いている
+        self.workbook.has_spill = False
     inner(self)
-    if self.workbook.has_spill:
+    if getattr(self.workbook, "has_spill", False):
         self._archive.writestr(SpillPart.path[1:], SpillPart.data)
         self.manifest.append(SpillPart)
 
@@ -295,6 +309,7 @@ def write_rels(self, inner=WorkbookWriter.write_rels):
 
 # このファイルを import したコードでも効く
 WorksheetReader.bind_merged_cells, WorksheetReader.bind_hyperlinks, Worksheet.unmerge_cells = bind_merged_cells, bind_hyperlinks, unmerge_cells
+openpyxl.reader.excel.read_rich_text = read_rich_text
 openpyxl.reader.excel.read_string_table, WorkSheetParser.parse_cell, XlCell.check_string = read_string_table, parse_cell, check_string
 cell_writer._set_attributes, sheet_writer.write_cell = set_attributes, write_cell
 ExcelWriter._write_worksheets, WorkbookWriter.write_rels = write_worksheets, write_rels
@@ -1327,29 +1342,65 @@ def lost_under(old: Book, new: Book, gone: dict[Cell, Cell]) -> list[Cell]:
 PLAIN_TOTAL = re.compile(r"=(?:SUM|AVERAGE|MAX|MIN|COUNT|MEDIAN|LARGE|SMALL|PRODUCT)\([^()]*\)", re.I)
 
 
+def seen_blanks(book: Book, blanks: list[Cell]) -> tuple[list[Cell], list[Cell]]:
+    """空の文字（""）が入ったセルのうち式が見ているもの（範囲ごとに1つ）と、その式。文字を飛ばす合計などは、結果が変わらないので数えない。"""
+    rows: dict[tuple, list[int]] = collections.defaultdict(list)
+    for s, r, c in sorted(blanks):
+        rows[s, c].append(r)
+    hit, users = set(), []
+    for f in book.formulas if rows else ():
+        if PLAIN_TOTAL.fullmatch(book.formulas[f]):
+            continue
+        n = len(users)
+        for s, r1, c1, r2, c2 in book.refs(f)[0]:
+            for col in [c1] if c1 == c2 else [k[1] for k in rows if k[0] == s and c1 <= k[1] <= c2]:
+                at = rows.get((s, col), [])
+                i = bisect.bisect_left(at, r1)
+                if i < len(at) and at[i] <= r2:
+                    hit.add((s, at[i], col))
+                    users[n:] = [f]
+    return sorted(hit), users
+
+
+def lost_blanks(old: Book, new: Book) -> list[Cell]:
+    """空の文字が入っていて、空のセルになった所。全部消えたときだけ見る（一部だけなら、値を入れたか、わざと消した）。"""
+    if new.blanks or not old.blanks:
+        return []
+    lines = []
+    for b in (old, new):      # 行ごとの、見えている値の並び
+        d: dict[tuple, list] = collections.defaultdict(list)
+        for c in sorted(b.cells):
+            if c not in b.formulas:
+                d[c[:2]].append(b.cells[c])
+        lines.append(d)
+
+    @functools.lru_cache(maxsize=None)
+    def moved(s: str, r: int) -> int | None:
+        """この行が何行ずれたか。ほかの値が入れ替わったか、行が無くなったなら None。"""
+        want = lines[0].get((s, r), [])
+        for k in (0, *(k * x for k in range(1, 31) for x in (1, -1))) if want else (0,):
+            rest = iter(lines[1].get((s, r + k), []))
+            if all(v in rest for v in want):      # 列を足しても、値の並びは変わらない
+                return k
+        return None
+    full = [collections.Counter(c[:2] for c in b.cells) for b in (old, new)]
+    # 行の中身が増えていなければ、その場所に入った値は、列がずれて来たもの
+    return [c for c in old.blanks if (k := moved(c[0], c[1])) is not None
+            and ((c[0], c[1] + k, c[2]) not in new.cells or full[1][c[0], c[1] + k] <= full[0][c[:2]])]
+
+
 def lost_marks(old: Book, new: Book) -> list[tuple[str, list[Cell], str]]:
     """openpyxl の普通の読み書きで落ちて、式の結果が変わるもの。（何が、場所、残し方）"""
+    def body(b: Book, c: Cell) -> tuple:
+        return c[0], b.cells[c].rpartition("}@")[0]
     out = []
-    arrays = {c for c, v in new.cells.items() if isinstance(v, str) and v.startswith("{=")} - new.spills
-    text = {(c[0], old.cells[c].rpartition("}@")[0]) for c in old.spills}
-    if gone := [c for c in arrays if c in old.spills or (c[0], new.cells[c].rpartition("}@")[0]) in text]:
-        out.append(("スピルの式が、決まった範囲だけの配列の式になった", gone, KEEP_SPILL))
-    if old.blanks and not new.blanks:      # 全部消えたときだけ。一部だけなら、値を入れたか、わざと消した
-        rows: dict[tuple, list[int]] = collections.defaultdict(list)
-        for c in sorted(old.blanks):
-            if c not in new.cells and c[0] in new.sheets:
-                rows[c[0], c[2]].append(c[1])
-        hit = set()
-        for f in new.formulas:
-            if not PLAIN_TOTAL.fullmatch(new.formulas[f]):      # 文字を飛ばす合計などは変わらない
-                for s, r1, c1, r2, c2 in new.refs(f)[0]:
-                    for col in [c1] if c1 == c2 else [k[1] for k in rows if k[0] == s and c1 <= k[1] <= c2]:
-                        at = rows.get((s, col), [])
-                        i = bisect.bisect_left(at, r1)
-                        if i < len(at) and at[i] <= r2:
-                            hit.add((s, at[i], col))
-        if hit:
-            out.append(('空の文字（""）が入ったセルが全部、空のセルになった。COUNTA や = で見ている式の結果が変わる', sorted(hit), KEEP))
+    if len(new.spills) < len(old.spills):
+        a, b = ({c for c, v in x.cells.items() if isinstance(v, str) and v.startswith("{=")} - x.spills for x in (old, new))
+        spill, plain_array = {body(old, c) for c in old.spills}, {body(old, c) for c in a}
+        if gone := [c for c in b if body(new, c) in spill or c in old.spills and body(new, c) not in plain_array]:
+            out.append(("スピルの式が、決まった範囲だけの配列の式になった", gone, KEEP_SPILL))
+    if hit := seen_blanks(new, lost_blanks(old, new))[0]:
+        out.append(('空の文字（""）が入ったセルが全部、空のセルになった。COUNTA や = で見ている式の結果が変わる', hit, KEEP))
     if any("PHONETIC(" in f.upper() for f in new.formulas.values()):
         now = {v for v in new.cells.values() if isinstance(v, str)}
         if gone := [c for t, cells in old.ruby.items() if t in now and t not in new.ruby for c in cells]:
@@ -1850,6 +1901,9 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             if blind:
                 un.append(f"LibreOffice が計算できない関数か、引用符の付いたシートをまたぐ範囲（'1月:3月'!A1）を使う式と、その影響先 {len(blind)} 個: {some(blind)}。INDEX+MATCH や SUMIFS、シートごとの足し算などに書き換えるか、"
                           "本人が Excel で開いて上書き保存してから、もう一度 check する")
+            if "LibreOffice" in how and (users := seen_blanks(book, book.blanks)[1]):
+                warn.append(f'空の文字（""）が入ったセルを見ている式 {len(users)} 個: {some(users, 3)}。LibreOffice は空のセルとして計算するので、COUNTA などは Excel と違うことがある。'
+                            "違っても式や「確認」を直さず、本人が Excel で見る")
             for i, t in tests:
                 parsed = read_test(t)
                 if parsed and any(b and b[:3] in blind for b in (parsed[0], parse_ref(parsed[2], None))):
