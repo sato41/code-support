@@ -1297,8 +1297,14 @@ def lost_under(old: Book, new: Book, gone: dict[Cell, Cell]) -> list[Cell]:
     one = len(set(old.sheets) - set(new.sheets)) == len(set(new.sheets) - set(old.sheets)) == 1
     for s in (x for x in old.sheets if x not in new.sheets):
         mine = [(c, v) for c, v in old.cells.items() if c[0] == s]
-        same = {t: sum(new.cells.get((t, *c[1:])) == v for c, v in mine) for t in new.sheets if t not in old.sheets and t not in back}
-        if same and (one or max(same.values()) * 2 > len(mine)):
+        words = collections.Counter(repr(v) for c, v in mine if c not in old.formulas)
+        same = {}
+        for t in (t for t in new.sheets if t not in old.sheets and t not in back):
+            moved = collections.Counter(repr(v) for c, v in new.cells.items() if c[0] == t and c not in new.formulas) & words      # 行や列がずれても、同じ値がある
+            here = sum(new.cells.get((t, *c[1:])) == v for c, v in mine)
+            if one or here * 2 > len(mine) or sum(moved.values()) * 2 > sum(words.values()):
+                same[t] = here + sum(moved.values())
+        if same:
             back[max(same, key=same.get)] = s
 
     def named(c: Cell) -> Cell:
@@ -1368,9 +1374,8 @@ def lost_marks(old: Book, new: Book) -> list[tuple[str, list[Cell], str]]:
         return c[0], b.cells[c].rpartition("}@")[0]
     out = []
     if len(new.spills) < len(old.spills):
-        a, b = ({c for c, v in x.cells.items() if isinstance(v, str) and v.startswith("{=")} - x.spills for x in (old, new))
-        spill, plain_array = {body(old, c) for c in old.spills}, {body(old, c) for c in a}
-        if gone := [c for c in b if body(new, c) in spill or c in old.spills and body(new, c) not in plain_array]:
+        spill = {body(old, c) for c in old.spills}      # 式が同じものだけを見る。式を書き換えたなら、変わったセルとして見える
+        if gone := [c for c, v in new.cells.items() if isinstance(v, str) and v.startswith("{=") and c not in new.spills and body(new, c) in spill]:
             out.append(("スピルの式が、決まった範囲だけの配列の式になった", gone, KEEP_SPILL))
     if any("PHONETIC(" in f.upper() for f in new.formulas.values()):
         now = {v for v in new.cells.values() if isinstance(v, str)}
@@ -1875,7 +1880,8 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             if blind:
                 un.append(f"LibreOffice が計算できない関数か、引用符の付いたシートをまたぐ範囲（'1月:3月'!A1）を使う式と、その影響先 {len(blind)} 個: {some(blind)}。INDEX+MATCH や SUMIFS、シートごとの足し算などに書き換えるか、"
                           "本人が Excel で開いて上書き保存してから、もう一度 check する")
-            if "LibreOffice" in how and (users := seen_blanks(book, book.blanks)[1]):
+            users = seen_blanks(book, book.blanks)[1] if "LibreOffice" in how else []
+            if users:
                 warn.append(f'空の文字（""）が入ったセルを見ている式 {len(users)} 個: {some(users, 3)}。LibreOffice は空のセルとして計算するので、COUNTA などは Excel と違うことがある。'
                             "違っても式や「確認」を直さず、本人が Excel で見る")
             for i, t in tests:
@@ -1884,6 +1890,10 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
                     un.append(f"{i.id} の確認「{t}」: LibreOffice では計算できない")
                 elif why := run_test(t, vals, book):
                     cell = parsed and parsed[0]
+                    if cell and users and not set(users).isdisjoint([cell[:3], *book.upstream([cell[:3]])]):
+                        un.append(f"{i.id} の確認「{t}」: {why}（{how}）。空の文字が入ったセルを見ているので、Excel では合うかもしれない。式や「確認」を直さず、"
+                                  "本人が Excel で開いて上書き保存してから、もう一度 check する")
+                        continue
                     up = {c for c in book.upstream([cell[:3]]) if c in ch} if cell else set()
                     only = up and cell[:3] not in ch and all(any(inside(c, b) for x in items for b in x.inputs) for c in up)
                     ng.append(f"{i.id} の確認が合わない「{t}」: {why}（{how}）" + ("。前の合格版から変わったのは「入力」の値だけ。"

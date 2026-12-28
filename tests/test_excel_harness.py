@@ -1774,6 +1774,7 @@ def spill_book(name, spills, arrays):
     (([("D1", "=UNIQUE(A1:A3)")], [("F1", "=UNIQUE(A1:A3)")]), ([("D1", "=UNIQUE(A1:A3)")], [("F1", "=UNIQUE(A1:A3)")]), []),      # 同じ式の、昔からの配列の式
     (([("D3", "=UNIQUE(A1:A3)")], [("D2", "=SUM(A1:A3*2)")]), ([], [("D4", "=UNIQUE(A1:A3)"), ("D3", "=SUM(A1:A3*2)")]), ["表!D4"]),
     (([("D3", "=UNIQUE(A1:A3)")], []), ([], []), []),      # 式ごと消した。変わったセルとして見える
+    (([("D3", "=UNIQUE(A1:A3)")], []), ([], [("D3", "=SUM(A1:A3*2)")]), []),      # わざと別の配列の式にした。同じ
 ])
 def test_old_array_formulas_are_not_lost_spills(tmp_path, monkeypatch, old, new, want):
     monkeypatch.chdir(tmp_path)
@@ -1818,3 +1819,36 @@ def test_results_of_formulas_that_see_empty_text_are_told(tmp_path, monkeypatch,
     assert h.main(["init", "book.xlsx"]) == 0
     h.main(["check"])
     assert '空の文字（""）が入ったセルを見ている式 1 個: 表!E1。LibreOffice は空のセルとして計算する' in capsys.readouterr().out
+
+
+def test_renamed_sheet_with_rows_and_another_sheet_added(tmp_path):
+    rows = ["計", 5, 1], ["計2", 6, 2]
+    old = sheet(rows, "A1:B1", "A2:B2")
+    old.create_sheet("控え")["A1"] = "計"
+    for third in ("足したシート", "控えの新しい名前"):
+        new = sheet([["題"], *rows], "A2:B2", "A3:B3")
+        new.active.title = "新しい名前"
+        new.create_sheet(third)["A1"] = "計"
+        if third == "足したシート":
+            new.create_sheet("控え")["A1"] = "計"
+        assert lost(old, new, tmp_path) == [], third
+        new.active["B3"] = None
+        assert lost(old, new, tmp_path) == ["表!B2"], third
+
+
+@needs_office
+def test_answer_that_differs_because_of_empty_text_is_unverified(tmp_path, monkeypatch, capsys):
+    """LibreOffice は空の文字を数えない。Excel で合う「確認」を、AI に書き換えさせない。関係ない式の間違いは、今までどおり NG。"""
+    monkeypatch.chdir(tmp_path)
+    raw_book("book.xlsx", EMPTY, '<c r="D1"><f>E1*2</f></c>', '<c r="E1"><f>COUNTA(A1:B3)</f></c>')
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb.active["F1"] = "=LEN(A1)"
+    wb.save("book.xlsx")
+    assert h.main(["init", "book.xlsx"]) == 0
+    spec("- 範囲: 表!*", "- 範囲: 表!*\n- 確認: 表!E1 = 4\n- 確認: 表!D1 = 8\n- 確認: 表!F1 = 9")
+    h.main(["confirm", "R1", "手で数えた"])
+    capsys.readouterr()
+    h.main(["check"])
+    out = capsys.readouterr().out
+    assert out.count("Excel では合うかもしれない") == 2 and out.count("確認が合わない") == 1 and "確認が合わない「表!F1 = 9」" in out
+
