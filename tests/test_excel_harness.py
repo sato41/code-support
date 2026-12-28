@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import openpyxl
@@ -1015,9 +1016,9 @@ def merged(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
 
 
-def by_ai(first=""):
+def by_ai(first="", body="wb.active['E1'] = 'メモ'"):
     """AI が書くコードと同じように、別のプロセスで直して保存する。"""
-    code = first + "import openpyxl\nwb = openpyxl.load_workbook('book.xlsx')\nwb.active['E1'] = 'メモ'\nwb.save('book.xlsx')\n"
+    code = first + "import openpyxl\nwb = openpyxl.load_workbook('book.xlsx')\n" + body + "\nwb.save('book.xlsx')\n"
     Path("fix.py").write_text(code, encoding="utf-8")
     subprocess.run([sys.executable, "fix.py"], check=True)
 
@@ -1042,10 +1043,26 @@ def test_import_of_the_harness_keeps_values_under_a_merge(merged, capsys):
     h.main(["confirm", "R1", "メモを足しただけ"])
     assert h.main(["check"]) == 0
     assert "結合の下" not in capsys.readouterr().out
-    # 計算のために作る写しでも消えない（正しい合計は 6）
-    spec("- 確認: なし（試験）", "- 確認: 表!C1 = 6")
-    h.main(["confirm", "R1", "1+5=6 を手で計算した"])
-    assert h.main(["check"]) == 0
+
+
+@needs_office
+def test_the_copy_made_for_calculation_keeps_values_under_a_merge(tmp_path, monkeypatch):
+    """計算結果が一部だけ入っているブックは、値を落とした写しを LibreOffice に渡す。そこで隠れた値を落とすと合計が 1 になる。"""
+    monkeypatch.chdir(tmp_path)
+    wb = merged_book()
+    wb.active["D1"] = "=C1+0"
+    wb.save("plain.xlsx")
+    with zipfile.ZipFile("plain.xlsx") as a, zipfile.ZipFile("book.xlsx", "w") as b:
+        for n in a.namelist():
+            x = a.read(n)
+            if n == "xl/worksheets/sheet1.xml":
+                x, done = re.subn(rb"(SUM\(A1:B1\)</f>)<v ?/>|(SUM\(A1:B1\)</f>)<v></v>", rb"\1\2<v>999</v>", x)
+                assert done == 1
+            b.writestr(n, x)
+    assert h.main(["init", "book.xlsx"]) == 0
+    p = h.Project(tmp_path)
+    got, how = h.values(p, p.build())
+    assert "LibreOffice" in how and got["表", 1, 3] == got["表", 1, 4] == 6
 
 
 @needs_office
@@ -1067,3 +1084,58 @@ def test_a_huge_merge_is_read_quickly(tmp_path):
     wb.active["C9"] = 3
     wb.save(tmp_path / "book.xlsx")
     assert sorted(h.Book(tmp_path / "book.xlsx").under) == [("表", 1, 2), ("表", 9, 3)]
+
+
+ADD_ROWS = "ws = wb.active; ws.unmerge_cells('A5:B5'); ws.insert_rows(3); ws.%s('A6:B6')"      # openpyxl で行を足すときの定番の書き方
+
+
+@needs_office
+@pytest.mark.parametrize("first, again, lost", [("", "merge_cells", True), ("import excel_harness\n", "merge_cells", True), ("import excel_harness\n", "merged_cells.add", False)])
+def test_adding_rows_above_a_merge(tmp_path, monkeypatch, capsys, first, again, lost):
+    """行がずれると、元の番地 B5 には別の値（元の B4）が入る。それでも、99 が消えたことに気づく。"""
+    monkeypatch.chdir(tmp_path)
+    shutil.copy(h.__file__, tmp_path)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "表"
+    for i in range(1, 5):
+        ws.append([f"品{i}", i * 10])
+    ws["A5"], ws["B5"] = "計", 99
+    ws.merged_cells.add("A5:B5")
+    wb.create_sheet("集計")["A1"] = "=SUM(表!B:B)"
+    wb.save("book.xlsx")
+    assert h.main(["init", "book.xlsx"]) == 0
+    by_ai(first, ADD_ROWS % again)
+    capsys.readouterr()
+    h.main(["check"])
+    out = capsys.readouterr().out
+    assert ("結合の下に隠れていた値 1→0" in out) == lost
+    if not lost:
+        assert h.Book(Path("book.xlsx")).cells["表", 6, 2] == 99
+
+
+@needs_office
+def test_unmerge_after_import_keeps_values_and_does_not_stop(merged, capsys):
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb.active.merge_cells("A3:C3")      # 値も書式も無い結合。左上以外のセルはファイルに書かれない
+    wb.save("book.xlsx")
+    by_ai("import excel_harness\n", "wb.active.unmerge_cells('A3:C3'); wb.active.unmerge_cells('A1:B1')")
+    ws = openpyxl.load_workbook("book.xlsx").active
+    assert not ws.merged_cells.ranges and ws["B1"].value == 5
+    with pytest.raises(ValueError):
+        ws.unmerge_cells("A1:B1")
+    new = openpyxl.Workbook().active      # ふつうの結合と解除
+    new["A1"], new["B1"] = 1, 2
+    new.merge_cells("A1:B2")
+    new.unmerge_cells("A1:B2")
+    assert (new["A1"].value, new["B1"].value) == (1, None)
+    new["B2"] = 3
+    h.main(["check"])
+    assert "結合の下" not in capsys.readouterr().out
+
+
+@needs_office
+def test_new_value_under_a_merge_is_a_warning(merged, capsys):
+    by_ai("import excel_harness\n", "wb.active.merged_cells.add('A5:B5'); wb.active['B5'] = 12345")
+    h.main(["check"])
+    assert "結合の下に隠れた値が増えた 1→2（見えないが式からは使われる）: 表!B5" in capsys.readouterr().out

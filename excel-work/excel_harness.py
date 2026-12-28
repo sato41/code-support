@@ -39,12 +39,14 @@ from pathlib import Path
 
 try:
     import openpyxl
+    from openpyxl.cell.cell import MergedCell
     from openpyxl.formula import Tokenizer
     from openpyxl.utils import FORMULAE, column_index_from_string, get_column_letter
     from openpyxl.utils.datetime import to_excel
     from openpyxl.worksheet._reader import WorksheetReader
     from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
+    from openpyxl.worksheet.worksheet import Worksheet
 except ImportError:
     sys.exit("openpyxl 3.1 以上が要る。pip install -U openpyxl を実行する")
 
@@ -114,7 +116,9 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
 """
 IN_XLSX = "済んだら impact で本人の変更を見て、confirm・check・save で取り込んでから直す。"
 IN_PY = "済んだら impact が止まって本人の変更を出すので、それを .py に移し、{book} を別の場所へ移してから impact をやり直す。"
-HOW_XLSX = "Excel を直す。openpyxl で開いて保存すると、図形・ピボット・一部の入力規則などが落ちることがある（check が見つける）。\n   直すコードの先頭に `import {stem}` と書く（結合したセルの下に隠れた値が、読み書きで消えなくなる）。"
+KEEP_UNDER = ("openpyxl の普通の読み書きと merge_cells で消える。直すコードの先頭に `import {stem}` と書き、結合し直すときは merge_cells でなく "
+              "ws.merged_cells.add('A1:B1') を使うと残る")
+HOW_XLSX = "Excel を直す。openpyxl で開いて保存すると、図形・ピボット・一部の入力規則などが落ちることがある（check が見つける）。\n   結合したセルの下に隠れた値は、" + KEEP_UNDER + "。"
 HOW_PY = "正本の .py だけを直す。{book} は .py から作り直されるので直接直さない。"
 
 
@@ -129,7 +133,17 @@ def bind_merged_cells(self):
         self.ws.merged_cells = MultiCellRange([CellRange(m.ref) for m in self.parser.merged_cells.mergeCell])
 
 
-WorksheetReader.bind_merged_cells = bind_merged_cells      # このファイルを import したコードでも効く
+def unmerge_cells(self, range_string=None, start_row=None, start_column=None, end_row=None, end_column=None):
+    """結合を解く。元の unmerge_cells は下のセルを全部消すので、隠れた値まで消え、セルが無い所では KeyError になる。"""
+    cr = CellRange(range_string=range_string, min_col=start_column, min_row=start_row, max_col=end_column, max_row=end_row)
+    if cr.coord not in self.merged_cells:
+        raise ValueError(f"Cell range {cr.coord} is not merged")
+    self.merged_cells.remove(cr)
+    for k in [k for k, c in self._cells.items() if isinstance(c, MergedCell) and cr.min_row <= k[0] <= cr.max_row and cr.min_col <= k[1] <= cr.max_col]:
+        del self._cells[k]
+
+
+WorksheetReader.bind_merged_cells, Worksheet.unmerge_cells = bind_merged_cells, unmerge_cells      # このファイルを import したコードでも効く
 
 
 def plain(v):
@@ -1216,9 +1230,15 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     flat = [c for c in ch if c in old.formulas and c in book.cells and c not in book.formulas]
     if flat:
         lost.append(f"値に変わった式 {len(flat)} 個（{some(flat, 3)}）")
-    if len(book.under) < len(old.under) and (gone := [c for c in old.under if c not in book.cells]):      # 数も見る。行を足すと番地だけがずれる
-        lost.append(f"結合の下に隠れていた値 {len(old.under)}→{len(book.under)}（{some(gone, 3)}。見えないが式からは使われる。openpyxl の普通の読み書きで消える。"
-                    f"直すコードの先頭に import {Path(__file__).stem} と書くと残る）")
+    if len(book.under) < len(old.under):      # 結合を解いて見えるようになっただけなら、値は残っている
+        def shape(b, c):
+            return c[0], pattern(b.formulas[c], c[1], c[2]) if c in b.formulas else repr(b.cells[c])
+        fewer = collections.Counter(shape(old, c) for c in old.cells) - collections.Counter(shape(book, c) for c in book.cells)
+        # 行を足すと番地がずれ、元の番地に別の値が入る。そこは、同じ値がシートから減ったかで見る
+        if gone := [c for c in old.under if c not in book.cells or shape(book, c) != shape(old, c) and shape(old, c) in fewer]:
+            lost.append(f"結合の下に隠れていた値 {len(old.under)}→{len(book.under)}（{some(gone, 3)}。見えないが式からは使われる。{KEEP_UNDER.format(stem=Path(__file__).stem)}）")
+    elif len(book.under) > len(old.under):
+        warn.append(f"結合の下に隠れた値が増えた {len(old.under)}→{len(book.under)}（見えないが式からは使われる）: {some([c for c in book.under if c not in old.under] or book.under, 3)}")
     if lost:
         text = "前の合格版から失われたもの: " + "、".join(lost)
         if removed_ok:
