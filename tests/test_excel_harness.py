@@ -825,8 +825,8 @@ def test_zeros_written_by_xlsxwriter_are_not_results(tmp_path, monkeypatch, caps
             z.writestr(n, v)
     assert h.uncalculated(Path("book.xlsx")) == 0
     capsys.readouterr()
-    assert h.main(["check"]) == 1
-    assert "エラー値の式 1 個（LibreOffice の計算結果）: 計!A3" in capsys.readouterr().out
+    h.main(["check"])
+    assert "エラー値のままの式 1 個（#DIV/0! 1）: 計!A3" in capsys.readouterr().out      # 0 を信じていれば、エラーに気づかない
 
 
 @needs_office
@@ -1151,3 +1151,95 @@ def test_cell_shows_results_after_check_and_find_groups_same_formulas(proj, caps
     edit(入力_B2=30)
     h.main(["brief", "--cell", "集計!B8"])
     assert "今の計算結果" not in capsys.readouterr().out
+
+
+def insert_row(sheet, at, fix=True, others=True):
+    """at の行に空きを作る。fix なら、そのシートの式の参照も直す（Excel の「行の挿入」と同じ）。"""
+    wb = openpyxl.load_workbook("book.xlsx")
+
+    def shift(f, home):
+        def one(m):
+            q, ref = m[1] or "", re.sub(r"(\$?[A-Z]+\$?)(\d+)", lambda x: x[1] + str(int(x[2]) + (int(x[2]) >= at)), m[2])
+            return q + (ref if (q.rstrip("!") or home) == sheet else m[2])
+        return re.sub(r"([^\W\d]\w*!)?(\$?[A-Z]+\$?\d+(?::\$?[A-Z]+\$?\d+)?)", one, f)
+    for ws in wb:
+        if ws.title == sheet:
+            ws.insert_rows(at)
+        for row in ws.iter_rows():
+            for c in row:
+                if isinstance(c.value, str) and c.value.startswith("=") and (fix if ws.title == sheet else others):
+                    c.value = shift(c.value, ws.title)
+    wb.save("book.xlsx")
+
+
+@needs_office
+def test_inserting_a_row_is_a_move_not_a_loss(proj, capsys):
+    edit(集計_A8="合計", 集計_A9="注", 集計_B9="=B8*2", まとめ_B1="=集計!B9")
+    spec("まとめ!B1 = 605 ± 0.001", "まとめ!B1 = 1100")
+    h.main(["confirm", "R2", "R3", "550*2=1100"])
+    assert h.main(["save", "出発点"]) == 0
+    insert_row("集計", 9)
+    edit(集計_A9="足した行", 集計_B9=7)      # 式のあった所に値が入る。式は1行下へ移っただけ
+    h.main(["confirm", "R2", "R3", "行を足した"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 0
+    out = capsys.readouterr().out
+    assert "場所が移っただけのセル: 集計" in out and "失われた" not in out and "場所が移っただけで結果は同じ式が 1 個" in out
+
+
+@needs_office
+def test_formula_still_looking_at_the_old_place_is_stopped(proj, capsys):
+    edit(集計_A8="合計", 集計_B9="=B8*2", まとめ_B1="=集計!B9")
+    spec("まとめ!B1 = 605 ± 0.001", "なし（形だけを見る）")
+    h.main(["confirm", "R2", "R3", "式の形を見た"])
+    assert h.main(["save", "出発点"]) == 0
+    insert_row("集計", 9, others=False)
+    edit(集計_B9=7)
+    h.main(["confirm", "R2", "R3", "行を足した"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    assert "元の場所を見たままの式 1 個: まとめ!B1（集計!B9 は 集計!B10 へ移った）" in capsys.readouterr().out
+
+
+@needs_office
+def test_flattened_formula_is_not_excused_by_a_copy_below(proj, capsys):
+    """式を値に変え、下に同じ形の式を足しただけでは「移った」とみなさない。"""
+    edit(入力_A7="品6", 入力_B7=60, 入力_C7=6, 集計_B6=250, 集計_A7="=入力!A7", 集計_B7="=入力!B7*入力!C7")
+    h.main(["confirm", "R1", "R2", "R3", "行を足した"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    assert "値に変わった式 1 個（集計!B6）" in capsys.readouterr().out
+
+
+@needs_office
+def test_old_errors_are_noted_and_new_errors_stop(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    make()
+    edit(まとめ_C1="=1/0")
+    h.main(["init", "book.xlsx"])
+    spec("- 範囲: 集計!*", "- 範囲: 集計!*\n- 確認: 集計!B8 = 550")
+    spec("- 範囲: まとめ!*", "- 範囲: まとめ!*\n- 確認: まとめ!B1 = 605 ± 0.001")
+    h.main(["confirm", "R2", "R3", "手計算と合う"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 0
+    assert "前の版から同じエラー値のままの式 1 個（#DIV/0! 1）" in capsys.readouterr().out
+    edit(まとめ_C2="=2/0")
+    h.main(["confirm", "R3", "式を足した"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    assert "新しく出たエラー値の式 1 個" in capsys.readouterr().out
+
+
+def test_long_texts_show_the_part_that_differs():
+    a = "説明" * 60 + "H14 を見る"
+    assert "H14 を見る → …" in h.two(a, a.replace("H14", "H15")) and "H15 を見る" in h.two(a, a.replace("H14", "H15"))
+
+
+@needs_office
+def test_errors_in_a_newly_made_book_stop_even_from_the_start(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    Path("make.py").write_text(SMALL_PY.replace("=A1*2", "=A1/0"), encoding="utf-8")
+    h.main(["init", "book.xlsx", "--py", "make.py"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    assert "新しく出たエラー値の式 1 個" in capsys.readouterr().out
