@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """AI に Excel を作らせる・直させるときのハーネス。このファイル1つ（Python 3.9 以上と openpyxl だけ）で動く。
-git は要らない。1つのフォルダで1つのブックを扱い、そのフォルダと、中に作る history フォルダ（brief --files のときは brief フォルダも）の外には書かない
+git は要らない。1つのフォルダで1つのブックを扱い、そのフォルダの外には書かない。新しいフォルダも作らない。
+履歴は、ブックと同じ場所に history_ で始まる名前で並べる（前の版の道具が作った history フォルダがあれば、そのまま使う）
 （LibreOffice に計算させるときだけ、システムの一時フォルダを使い、終わったら消す）。
 マクロはブックに入れない。VBA のソースを vba_名前.txt に置いて版に残し、Excel への組み込みと実行は本人がする。
 
@@ -8,7 +9,7 @@ git は要らない。1つのフォルダで1つのブックを扱い、その�
   python excel_harness.py init ブック.xlsx --py 作成.py   Excel を作る .py を正本にする（作成.py は出力先を1つ目の引数に取る）
   python excel_harness.py brief "頼みたいこと"       AI に渡す材料。小さいブックは全部、大きいブックは索引
   python excel_harness.py brief --id R2 [--page 2] | --cell 集計!B2:D9 | --find 言葉   索引から、要る所だけを読む
-  python excel_harness.py brief "頼みたいこと" --files   brief フォルダに、索引と項目ごとのファイルを書く
+  python excel_harness.py brief "頼みたいこと" --files   同じ場所に、索引と項目ごとのファイル（brief_…md）を書く
   python excel_harness.py fix                     openpyxl が保存のときに「None」へ変えたグラフの空の文字を戻す
   python excel_harness.py impact                  最後に合格した版から変わったセルと、式をたどった影響先・見直す設計項目
   python excel_harness.py confirm R2 "何を確かめたか"  設計項目と今の中身が合っていると記録する
@@ -17,7 +18,7 @@ git は要らない。1つのフォルダで1つのブックを扱い、その�
   python excel_harness.py log ／ diff [版] [版] ／ restore 版
 
 終了コード: 0＝合格、1＝NG がある、2＝未検証が残る（合格ではない）
-Excel に書き込むのは --py の作り直しと restore だけ。そのとき今のファイルは history/replaced_日時_名前 に控えを残す。
+Excel に書き込むのは --py の作り直しと restore だけ。そのとき今のファイルは history_replaced_日時_名前 に控えを残す。
 """
 from __future__ import annotations
 
@@ -83,7 +84,8 @@ PARTIAL = {"INDEX", "OFFSET"}      # 書いてある範囲の一部か、よそ�
 POSITION_ONLY = {"ROW", "COLUMN", "ROWS", "COLUMNS"}      # 場所だけを使い、中身は見ない関数
 WIP = "【途中・点検前】"
 TOOLS = {Path(__file__).name, "xlsx2py.py"}      # 版に入れない道具
-BRIEF = "brief"      # brief --files が書く場所
+BRIEF = "brief_"      # brief --files が書くファイルの名前の頭
+OWN = (HISTORY + "_", BRIEF)      # 道具が作るファイル。版には入れない
 RESULTS = "results.json.gz"      # 最後の合格版の計算結果
 LATEST = "latest.json.gz"      # 最後に check したときの計算結果
 MADE = ("py_print", "built", "built_file")      # いまのブックを、どの .py から作ったか
@@ -126,7 +128,7 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
   「.xlsm を開き、名前を付けて保存で『Excel ブック（.xlsx）』を選んで {book} に上書きしてください。元の .xlsm は消さないでください」。
   {intake}
   openpyxl で直すとボタンは落ちる。最初の取り込みで本人に一度だけ了承を取り、その言葉を「決まり」に残して --removed-ok に使う。
-- history/ の中は書き換えない。
+- 名前が history_ で始まるファイル（履歴）は、書き換えない・消さない・名前を変えない。
 """
 IN_XLSX = "済んだら impact で本人の変更を見て、confirm・check・save で取り込んでから直す。"
 IN_PY = "済んだら impact が止まって本人の変更を出すので、それを .py に移し、{book} を別の場所へ移してから impact をやり直す。"
@@ -803,14 +805,24 @@ def below_changed_text(p: "Project", items: list[Item], book: Book) -> list[Item
     return out
 
 
+def books_in(root: Path) -> list[Path]:
+    """ここにあるブック（Excel の一時ファイルと、道具の控えを除く）。"""
+    return sorted(x for x in root.glob("*.xlsx") if not x.name.startswith(("~$", *OWN)))
+
+
 # ---- 版と状態 ----------------------------------------------------------------
 class Project:
     def __init__(self, root: Path):
-        self.root, self.dir = root, root / HISTORY
+        self.root = root
+        self.old_style = (root / HISTORY / "state.json").exists()      # 前の版の道具は、history フォルダに入れていた
+        self.shown = HISTORY + ("/" if self.old_style else "_")
         try:
-            self.state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
+            self.state = json.loads((self.at("state.json")).read_text(encoding="utf-8"))
         except FileNotFoundError:
-            raise Stop("このフォルダはまだ始めていない。先に init する") from None
+            books = [x.name for x in books_in(root)]
+            raise Stop(f"履歴（{HISTORY}_state.json）がここ（{root}）に無い。ブックのある場所で動かしているかを確かめる。まだ始めていないなら、直す前のブックで "
+                       f"python {Path(__file__).name} init {books[0] if len(books) == 1 else 'ブック.xlsx'} を動かす"
+                       "（もう直してしまったときは、直す前のブックを戻してから。もとの状態が無いと、何が変わったかを調べられない）") from None
         self.book_path = root / self.state["book"]
         self.source = root / self.state["py"] if self.state.get("py") else None
         self._before: tuple | None = None
@@ -818,26 +830,30 @@ class Project:
         self.still = 0      # 移っただけで結果は同じ式の数
         self.vals: dict[Cell, object] | None = None      # check が計算した結果
 
+    def at(self, name: str) -> Path:
+        """履歴のファイルの場所。"""
+        return self.root / f"{self.shown}{name}"
+
     def write_state(self) -> None:
-        tmp = self.dir / "state.tmp"
+        tmp = self.at("state.tmp")
         tmp.write_text(json.dumps(self.state, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(self.dir / "state.json")
+        tmp.replace(self.at("state.json"))
 
     def tracked(self) -> list[str]:
         """版に入れるファイル。--py のときは同じフォルダの .py（分けて書いた部品）と、.py に名前が書いてあるデータも入れる。"""
         names = [self.state["book"], SPEC, *sorted(p.name for p in self.root.glob("vba_*.txt"))]
         if self.source:
-            codes = sorted(p.name for p in self.root.glob("*.py") if p.name not in TOOLS)
+            codes = sorted(p.name for p in self.root.glob("*.py") if p.name not in TOOLS and not p.name.startswith(OWN))
             text = "\n".join((self.root / n).read_bytes().decode("utf-8", "replace") for n in codes)
             known = {*names, *codes, *TOOLS, self.state["guide"]}
             folders = [d for d in self.root.iterdir() if d.is_dir() and d.name != HISTORY and d.name[0] not in "._"]
-            near = [*self.root.iterdir(), *(x for d in folders for x in d.iterdir() if x.name in text or (x.suffix == ".py" and d.name in text))]
+            near = [*(x for x in self.root.iterdir() if not x.name.startswith(OWN)), *(x for d in folders for x in d.iterdir() if x.name in text or (x.suffix == ".py" and d.name in text))]
             names += codes + sorted(n for x in near if x.is_file() and (n := x.relative_to(self.root).as_posix()) not in known and (x.name in text or x.suffix == ".py"))
         return [n for n in names if (self.root / n).exists()]
 
     def stored(self, n: int, name: str) -> Path:
-        """版 n の写し。フォルダを深く掘れない環境でも使えるよう、history の直下に並べる。"""
-        return self.dir / f"{n:04d}_{name.replace('/', '__')}"
+        """版 n の写し。フォルダを作れない環境でも使えるよう、同じ場所に並べる。"""
+        return self.at(f"{n:04d}_{name.replace('/', '__')}")
 
     def book_at(self, n: int | None) -> Path:
         return self.stored(self.version(n)["n"], self.state["book"])
@@ -850,7 +866,7 @@ class Project:
         for name, sha in v["files"].items():
             f = self.stored(n, name)
             if not f.exists() or digest(f.read_bytes()) != sha:
-                raise Stop(f"{HISTORY}/{f.name} が保存したときと違う（書き換えられたか消えた）")
+                raise Stop(f"{f.relative_to(self.root).as_posix()} が保存したときと違う（書き換えられたか消えた）")
         return v
 
     def dirty(self) -> list[str]:
@@ -871,8 +887,8 @@ class Project:
         head = "replaced_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         for n in names:
             if (self.root / n).exists():
-                shutil.copyfile(self.root / n, self.dir / f"{head}_{n.replace('/', '__')}")
-        return f"{HISTORY}/{head}_*"
+                shutil.copyfile(self.root / n, self.at(f"{head}_{n.replace('/', '__')}"))
+        return f"{self.shown}{head}_*"
 
     def build(self) -> Book:
         """今のブック。--py のときは、.py が変わったら作り直す。手で直された値や式があれば、消さずに止まる。"""
@@ -890,13 +906,13 @@ class Project:
                        f'（全部を見るには save "手直し" --wip のあと、diff {self.state["versions"][-1]["n"]} {self.state["versions"][-1]["n"] + 1} --all）')
         if now and old and self.state["py_print"] == self.py_print():
             return now
-        out = self.dir / ("tmp_" + self.state["book"])
+        out = self.at("tmp_" + self.state["book"])
         out.unlink(missing_ok=True)
         before = self.book_path.read_bytes() if self.book_path.exists() else None
         try:
             try:
                 r = subprocess.run([sys.executable, str(self.source), str(out)], cwd=self.root, capture_output=True, text=True,
-                                   encoding="utf-8", errors="replace", env={**os.environ, **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(self.dir)),
+                                   encoding="utf-8", errors="replace", env={**os.environ, **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(self.root)),
                                         "PYTHONIOENCODING": "utf-8"})      # openpyxl の一時ファイルも自分のフォルダの中に置かせる
             except OSError as e:
                 raise Stop(f"この環境では {self.source.name} を動かせない（{e}）。--py を使わず、.xlsx を直す方式で始める") from e
@@ -938,7 +954,7 @@ class Project:
     def results(self) -> dict[Cell, object] | None:
         """最後の合格版の計算結果（保存したときに残したもの）。無ければ None。"""
         try:
-            got = json.loads(gzip.decompress((self.dir / RESULTS).read_bytes()))
+            got = json.loads(gzip.decompress((self.at(RESULTS)).read_bytes()))
             return {(c[0], c[1], c[2]): v for c, v in got["cells"]} if got["book"] == digest(self.base().read_bytes()) else None
         except (OSError, ValueError, KeyError, EOFError):
             return None
@@ -958,7 +974,7 @@ class Project:
     def last_results(self) -> tuple[dict[Cell, object], str]:
         """今のブックを最後に check したときの計算結果。ブックがそのあと変わっていたら、最後の合格版の結果。"""
         try:
-            got = json.loads(gzip.decompress((self.dir / LATEST).read_bytes()))
+            got = json.loads(gzip.decompress((self.at(LATEST)).read_bytes()))
             if got["book"] == digest(self.book_path.read_bytes()):
                 return {(c[0], c[1], c[2]): v for c, v in got["cells"]}, "今の計算結果"
         except (OSError, ValueError, KeyError, EOFError):
@@ -967,11 +983,11 @@ class Project:
 
     def keep_latest(self, book: Book, vals: dict[Cell, object]) -> None:
         got = {"book": digest(self.book_path.read_bytes()), "cells": [(c, plain_result(vals.get(c))) for c in book.formulas]}
-        (self.dir / LATEST).write_bytes(gzip.compress(json.dumps(got, ensure_ascii=False).encode("utf-8"), 6))
+        (self.at(LATEST)).write_bytes(gzip.compress(json.dumps(got, ensure_ascii=False).encode("utf-8"), 6))
 
     def keep_results(self, book: Book, vals: dict[Cell, object]) -> None:
         got = {"book": digest(self.base().read_bytes()), "cells": [(c, plain_result(vals.get(c))) for c in book.formulas]}
-        (self.dir / RESULTS).write_bytes(gzip.compress(json.dumps(got, ensure_ascii=False).encode("utf-8"), 6))
+        (self.at(RESULTS)).write_bytes(gzip.compress(json.dumps(got, ensure_ascii=False).encode("utf-8"), 6))
 
     def save(self, message: str, kind: str, summary: list[str]) -> int:
         n = self.state["versions"][-1]["n"] + 1 if self.state["versions"] else 1
@@ -986,7 +1002,7 @@ class Project:
         when = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         self.state["versions"].append({"n": n, "time": when, "who": who, "kind": kind, "message": message, "files": files,
                                        "made": {k: self.state.get(k) for k in MADE} if self.source else None})
-        with open(self.dir / "LOG.md", "a", encoding="utf-8") as f:
+        with open(self.at("LOG.md"), "a", encoding="utf-8") as f:
             f.write(f"## 版 {n}（{when} {who}）{kind}\n{message}\n" + "".join(f"- {s}\n" for s in summary) + "\n")
         self.write_state()
         return n
@@ -1434,7 +1450,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         warn.append(f"もとになる項目の文章が変わった: {'、'.join(f'{i.id} {i.title}' for i in below)}。説明や決まりが今も合うかを見て confirm する")
     # 前の版にあった「確認」が消えたら止める（消せば点検を通せてしまう）
     try:
-        spec = p.base().with_name(p.base().name[:5] + SPEC).read_text(encoding="utf-8")
+        spec = p.stored(next(v["n"] for v in reversed(p.state["versions"]) if v["kind"] != WIP), SPEC).read_text(encoding="utf-8")
     except OSError:
         spec = ""
     now = {t for i in items for t in i.tests}
@@ -1885,7 +1901,7 @@ def index(p: Project, book: Book, rules: str, items: list[Item], ask: str, limit
     to = links(book, items)
     rows = [f"# 頼みたいこと\n{ask}\n", f"# このブックの決まり\n{rules or '（まだ無い）'}\n", "# ブック", book_line(p, book), "",
             "このブックは一度に読み切れないので、これは索引。中身は載っていない。",
-            *(["- 決まりは 01_rules.md。項目の中身は、同じフォルダの R1_1.md（項目_ページ）。関係する項目のファイルだけを読む。",
+            *([f"- 決まりは {BRIEF}01_rules.md。項目の中身は、同じ場所の {BRIEF}R1_1.md（項目_ページ）。関係する項目のファイルだけを読む。",
                "- 直す式と、その式が見ている先、その結果を使っている項目（下の「先」）は、必ずファイルを開いて見る。読んでいない所を推測で直さない。"] if files else
               [f"- 決まりは {p.state['guide']}（先に読む）。下から関係する所だけを、次の命令で読む（どれも前に python {Path(__file__).name} を付ける）。",
                "  項目の中身: brief --id R1 [--page 2]   セル: brief --cell 'シート 1'!B2:D9   言葉や数: brief --find 言葉 0.05",
@@ -1972,30 +1988,32 @@ def brief(p: Project, book: Book, rules: str, items: list[Item], ask: str, ids: 
 
 def write_files(p: Project, book: Book, rules: str, items: list[Item], ask: str, ids: list[str], limit: int) -> str:
     """AI がコマンドを使えないとき、渡せるようにファイルへ分けて書く。"""
-    out = p.root / BRIEF
-    out.mkdir(exist_ok=True)
-    for f in out.iterdir():      # 前に書いた分だけを片付ける（古い中身を渡さないように）
-        if re.fullmatch(r"(?:00_index(?:_\d+)?|01_rules|R[\w-]+_\d+)\.md", f.name):
+    def out(name: str) -> Path:
+        return p.root / f"{BRIEF}{name}.md"
+    for f in p.root.glob(f"{BRIEF}*.md"):      # 前に書いた分だけを片付ける（古い中身を渡さないように）
+        if re.fullmatch(BRIEF + r"(?:00_index(?:_\d+)?|01_rules|R[\w-]+_\d+)\.md", f.name):
             f.unlink()
     to = links(book, items)
     each = {i.id: item_pages(p, book, i, limit, item_head(book, items, i, to)) for i in items}
     got = index(p, book, rules, items, ask, limit, {k: len(v) for k, v in each.items()}, files=True)
     for n, rows in enumerate(got, 1):
-        (out / f"00_index{f'_{n}' if n > 1 else ''}.md").write_text("\n".join(rows) + end(n, len(got), f"00_index_{n + 1}.md"), encoding="utf-8")
+        out(f"00_index{f'_{n}' if n > 1 else ''}").write_text("\n".join(rows) + end(n, len(got), f"{BRIEF}00_index_{n + 1}.md"), encoding="utf-8")
     guide = p.root / p.state["guide"]
-    (out / "01_rules.md").write_text(guide.read_text(encoding="utf-8") if guide.exists() else "", encoding="utf-8")
+    out("01_rules").write_text(guide.read_text(encoding="utf-8") if guide.exists() else "", encoding="utf-8")
     chosen = [i for i in items if not ids or i.id in ids]
     for i in chosen:
         for n in range(1, len(each[i.id]) + 1):
-            (out / f"{i.id}_{n}.md").write_text(item_text(i, each[i.id], n), encoding="utf-8")
-    return (f"{BRIEF}/ に書いた: 索引（00_index.md{'' if len(got) == 1 else f' から {len(got)} 個'}）・決まり（01_rules.md）・中身 {sum(len(each[i.id]) for i in chosen)} 個。"
-            "AI には 00_index.md と 01_rules.md を先に渡し、AI が求めた項目のファイルだけを足す")
+            out(f"{i.id}_{n}").write_text(item_text(i, each[i.id], n), encoding="utf-8")
+    return (f"同じ場所に書いた: 索引（{BRIEF}00_index.md{'' if len(got) == 1 else f' から {len(got)} 個'}）・決まり（{BRIEF}01_rules.md）・中身 {sum(len(each[i.id]) for i in chosen)} 個。"
+            f"AI には {BRIEF}00_index.md と {BRIEF}01_rules.md を先に渡し、AI が求めた項目のファイルだけを足す")
 
 
 # ---- 操作 -------------------------------------------------------------------
 def init(root: Path, name: str, py: str | None) -> int:
-    if (root / HISTORY).exists():
+    if (root / HISTORY / "state.json").exists() or (root / f"{HISTORY}_state.json").exists():
         raise Stop("このフォルダはもう始めている")
+    if left := sorted(x.name for x in root.glob(f"{HISTORY}_*")):
+        raise Stop(f"前の履歴らしいファイルがある（{'、'.join(left[:3])}）。上書きしないように止めた。別の場所へ移してから始める")
     for f in (name, py):
         if f and Path(f).name != f:
             raise Stop("ブックと .py は、いまいるフォルダに置いて、名前だけを書く")
@@ -2007,10 +2025,9 @@ def init(root: Path, name: str, py: str | None) -> int:
     if not py and not (root / name).exists():
         raise Stop(f"{name} が無い（新しく作るなら、Excel を作る .py を書いて --py で指定する）")
     guide = "AGENTS.md" if not (root / "AGENTS.md").exists() else "AGENTS_excel.md"
-    (root / HISTORY).mkdir()
     try:
         state = {"book": name, "py": py, "guide": guide, "versions": [], "confirmed": {}}
-        (root / HISTORY / "state.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        (root / f"{HISTORY}_state.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
         p = Project(root)
         book = p.build()
         if not (root / SPEC).exists():
@@ -2028,8 +2045,11 @@ def init(root: Path, name: str, py: str | None) -> int:
             p.state["confirmed"][i.id] = [confirmation(i, items, book, "始めたときの中身（正しさは未確認）", "")]
         p.save("始めたときの状態（正しさは未確認）", "", [])
     except BaseException:
-        shutil.rmtree(root / HISTORY)      # いま作ったばかりの空の履歴だけを片付ける
+        for x in root.glob(f"{HISTORY}_*"):      # いま作ったばかりの履歴だけを片付ける（始める前に、1つも無いことを確かめてある）
+            x.unlink()
         raise
+    made = [x.name for x in sorted(root.glob(f"{HISTORY}_*"))]
+    print(f"履歴を作った（{root}）: {'、'.join(made)}")
     print(f"始めた。{SPEC}（設計書）と {guide}（AI への決まり）を見て、{SPEC} の「内容」と「確認」を埋める")
     return 0
 
@@ -2038,6 +2058,12 @@ def command(a: argparse.Namespace) -> int:
     root = Path.cwd()
     if a.cmd == "init":
         return init(root, a.book, a.py)
+    if a.cmd == "brief" and not any((root / x).exists() for x in (f"{HISTORY}_state.json", f"{HISTORY}/state.json")):
+        books = books_in(root)      # brief は直す前に動かすので、ここで始めてよい。check や save から始めると、直した後を「もと」にしてしまう
+        if len(books) == 1:
+            print(f"履歴がまだ無いので、今の {books[0].name} を「始めたときの状態」として始める（もう直した後なら、直す前のブックでやり直す）")
+            init(root, books[0].name, None)
+            print()
     if getattr(a, "removed_ok", None) is not None and len(a.removed_ok.strip()) < 3:
         raise Stop("--removed-ok には、なぜ減らしてよいかを本人の言葉で書く")
     p = Project(root)
@@ -2108,7 +2134,7 @@ def command(a: argparse.Namespace) -> int:
         for item in done:
             p.state["confirmed"].setdefault(item.id, []).append(
                 confirmation(item, items, book, note, datetime.datetime.now().strftime("%Y-%m-%d %H:%M")))
-        with open(p.dir / "LOG.md", "a", encoding="utf-8") as f:
+        with open(p.at("LOG.md"), "a", encoding="utf-8") as f:
             f.write("".join(f"- 確認 {i.id} {i.title}: {note}\n" for i in done))
         p.write_state()
         print("記録した: " + "、".join(f"{i.id} {i.title}" for i in done))
@@ -2162,10 +2188,10 @@ def command(a: argparse.Namespace) -> int:
     n = p.save(a.message, "合格", lines + moved + [f"注意: {w}" for w in warn])
     if p.vals is not None:
         p.keep_results(book, p.vals)
-    saved = f"保存した: 版 {n}（写しは {HISTORY}/{n:04d}_*）"
+    saved = f"保存した: 版 {n}（写しは {p.shown}{n:04d}_*）"
     if every:
-        (p.dir / f"{n:04d}_results.txt").write_text("\n".join(every) + "\n", encoding="utf-8")
-        moved.append(f"全部は {HISTORY}/{n:04d}_results.txt。この前後の数字を、そのまま本人への報告に載せる")
+        p.at(f"{n:04d}_results.txt").write_text("\n".join(every) + "\n", encoding="utf-8")
+        moved.append(f"全部は {p.shown}{n:04d}_results.txt。この前後の数字を、そのまま本人への報告に載せる")
     if moved:
         print("\n".join(moved))
     macros = sorted(x.name for x in root.glob("vba_*.txt"))
