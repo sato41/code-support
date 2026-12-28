@@ -42,6 +42,8 @@ try:
     from openpyxl.formula import Tokenizer
     from openpyxl.utils import FORMULAE, column_index_from_string, get_column_letter
     from openpyxl.utils.datetime import to_excel
+    from openpyxl.worksheet._reader import WorksheetReader
+    from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 except ImportError:
     sys.exit("openpyxl 3.1 以上が要る。pip install -U openpyxl を実行する")
@@ -112,7 +114,7 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
 """
 IN_XLSX = "済んだら impact で本人の変更を見て、confirm・check・save で取り込んでから直す。"
 IN_PY = "済んだら impact が止まって本人の変更を出すので、それを .py に移し、{book} を別の場所へ移してから impact をやり直す。"
-HOW_XLSX = "Excel を直す。openpyxl で開いて保存すると、図形・ピボット・一部の入力規則などが落ちることがある（check が見つける）。"
+HOW_XLSX = "Excel を直す。openpyxl で開いて保存すると、図形・ピボット・一部の入力規則などが落ちることがある（check が見つける）。\n   直すコードの先頭に `import {stem}` と書く（結合したセルの下に隠れた値が、読み書きで消えなくなる）。"
 HOW_PY = "正本の .py だけを直す。{book} は .py から作り直されるので直接直さない。"
 
 
@@ -121,6 +123,15 @@ class Stop(Exception):
 
 
 # ---- Excel を読む -----------------------------------------------------------
+def bind_merged_cells(self):
+    """openpyxl は、結合の左上以外の値を読むときに捨てる。Excel では隠れて見えないだけで、式からは使われるので残す。"""
+    if self.parser.merged_cells:
+        self.ws.merged_cells = MultiCellRange([CellRange(m.ref) for m in self.parser.merged_cells.mergeCell])
+
+
+WorksheetReader.bind_merged_cells = bind_merged_cells      # このファイルを import したコードでも効く
+
+
 def plain(v):
     """セルの中身を、比べられる形にそろえる。"""
     if isinstance(v, ArrayFormula):
@@ -259,6 +270,7 @@ class Book:
         self.iterate = bool(wb.calculation and wb.calculation.iterate)      # 反復計算（循環をわざと使う設定）
         self.cells: dict[Cell, object] = {}
         self.formats: dict[Cell, str] = {}
+        self.under: list[Cell] = []      # 結合の下に隠れた値
         self.tables: dict[str, tuple] = {}      # 名前 → (範囲, 列名, 見出しの行数, 集計の行数)
         self.rules: dict[tuple, str] = {}      # (シート, 範囲) → 入力規則の中身
         self.rule_formulas: dict[tuple, list[str]] = {}
@@ -268,6 +280,10 @@ class Book:
                 if c.value not in (None, ""):
                     self.cells[(ws.title, r, col)] = plain(c.value)
                     self.formats[(ws.title, r, col)] = re.sub(r'[\\"]', "", c.number_format).lower()      # Excel は保存時に \\ や " を足すことがある
+            for m in ws.merged_cells.ranges:
+                small = (m.max_row - m.min_row + 1) * (m.max_col - m.min_col + 1) < len(ws._cells)
+                self.under += [c for r, col in (m.cells if small else ws._cells) if m.min_row <= r <= m.max_row and m.min_col <= col <= m.max_col
+                               and (r, col) != (m.min_row, m.min_col) and (c := (ws.title, r, col)) in self.cells]
             for t in ws.tables.values():
                 cols = [x.name.lower() for x in t.tableColumns] or [str(x.value).lower() for x in ws[t.ref][0]]
                 self.tables[t.displayName.lower()] = (parse_ref(t.ref, ws.title), cols, 1 if t.headerRowCount is None else t.headerRowCount,
@@ -1200,6 +1216,9 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     flat = [c for c in ch if c in old.formulas and c in book.cells and c not in book.formulas]
     if flat:
         lost.append(f"値に変わった式 {len(flat)} 個（{some(flat, 3)}）")
+    if len(book.under) < len(old.under) and (gone := [c for c in old.under if c not in book.cells]):      # 数も見る。行を足すと番地だけがずれる
+        lost.append(f"結合の下に隠れていた値 {len(old.under)}→{len(book.under)}（{some(gone, 3)}。見えないが式からは使われる。openpyxl の普通の読み書きで消える。"
+                    f"直すコードの先頭に import {Path(__file__).stem} と書くと残る）")
     if lost:
         text = "前の合格版から失われたもの: " + "、".join(lost)
         if removed_ok:
@@ -1367,7 +1386,7 @@ def init(root: Path, name: str, py: str | None) -> int:
             rows += ["<!-- 書き方: 範囲＝この項目が受け持つセル（シート!* でシート全体）。入力＝値が日々変わってよいセル（変わっても見直しを求めない）。エラー可＝#N/A などが出てよいセル。マクロ＝vba_名前.txt。",
                      "     確認＝答えの分かっている値（例「- 確認: 損益!B5 = 120 ± 0.01」）。1つのシートを複数の項目に分けてよい。 -->\n"]
             (root / SPEC).write_text("\n".join(rows), encoding="utf-8")
-        how = HOW_PY.format(book=name) if py else HOW_XLSX
+        how = HOW_PY.format(book=name) if py else HOW_XLSX.format(stem=Path(__file__).stem)
         (root / guide).write_text(AGENTS.format(me=Path(__file__).name, spec=SPEC, how=how, book=name, intake=(IN_PY if py else IN_XLSX).format(book=name)), encoding="utf-8")
         items = read_spec(root)[1]
         for i in items:      # 出発点の中身を基準にする（正しいと確かめたという意味ではない）

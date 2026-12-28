@@ -1,6 +1,7 @@
 """excel_harness.py のテスト。小さなブックを実際に作り、コマンドと同じ入口から動かす。"""
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -989,3 +990,80 @@ def test_equal_and_not_equal_never_both_pass():
                 for width in ("", " ± 1", " ± 0..1"):
                     got = [h.run_test(f"計!A1 {sign} {side}{width}", {("計", 1, 1): a, ("計", 2, 1): b}, book) for sign in ("=", "<>", "<", ">=")]
                     assert got[0] or got[1], (a, b, side + width)
+
+
+# ---- 結合の下に隠れた値 ----
+def merged_book(row=1):
+    """A1:B1 を結合し、下に 5 が隠れている。C1 はその値も足す。"""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "表"
+    ws[f"A{row}"], ws[f"B{row}"], ws[f"C{row}"] = 1, 5, f"=SUM(A{row}:B{row})"
+    ws.merged_cells.add(f"A{row}:B{row}")
+    return wb
+
+
+@pytest.fixture
+def merged(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    shutil.copy(h.__file__, tmp_path)
+    merged_book().save("book.xlsx")
+    assert h.main(["init", "book.xlsx"]) == 0
+    spec("- 範囲: 表!*", "- 範囲: 表!*\n- 確認: なし（試験）")
+    assert h.main(["confirm", "R1", "1+5=6 を手で計算した"]) == 0
+    assert h.main(["save", "始め"]) == 0
+    capsys.readouterr()
+
+
+def by_ai(first=""):
+    """AI が書くコードと同じように、別のプロセスで直して保存する。"""
+    code = first + "import openpyxl\nwb = openpyxl.load_workbook('book.xlsx')\nwb.active['E1'] = 'メモ'\nwb.save('book.xlsx')\n"
+    Path("fix.py").write_text(code, encoding="utf-8")
+    subprocess.run([sys.executable, "fix.py"], check=True)
+
+
+@needs_office
+def test_value_lost_under_a_merge_is_ng(merged, capsys):
+    by_ai()
+    assert h.main(["impact"]) == 0
+    assert "表!B1: 5 → （空）" in capsys.readouterr().out
+    h.main(["confirm", "R1", "メモを足しただけ"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    out = capsys.readouterr().out
+    assert "結合の下に隠れていた値 1→0（表!B1。" in out and "NG 1 件" in out
+    assert h.main(["check", "--removed-ok", "本人: 隠れた値は要らない"]) == 0
+
+
+@needs_office
+def test_import_of_the_harness_keeps_values_under_a_merge(merged, capsys):
+    assert "`import excel_harness`" in Path("AGENTS.md").read_text(encoding="utf-8")
+    by_ai("import excel_harness\n")
+    h.main(["confirm", "R1", "メモを足しただけ"])
+    assert h.main(["check"]) == 0
+    assert "結合の下" not in capsys.readouterr().out
+    # 計算のために作る写しでも消えない（正しい合計は 6）
+    spec("- 確認: なし（試験）", "- 確認: 表!C1 = 6")
+    h.main(["confirm", "R1", "1+5=6 を手で計算した"])
+    assert h.main(["check"]) == 0
+
+
+@needs_office
+def test_moving_or_unmerging_is_not_a_loss(merged, capsys):
+    merged_book(row=3).save("book.xlsx")      # 上に2行足した形
+    h.main(["confirm", "R1", "行を足しただけ"])
+    h.main(["check"])
+    assert "結合の下" not in capsys.readouterr().out
+    wb = merged_book()
+    wb.active.merged_cells.ranges.clear()      # 結合を解いて、値は見えるようになった
+    wb.save("book.xlsx")
+    h.main(["check"])
+    assert "結合の下" not in capsys.readouterr().out
+
+
+def test_a_huge_merge_is_read_quickly(tmp_path):
+    wb = merged_book()
+    wb.active.merged_cells.add("A5:XFD1048576")
+    wb.active["C9"] = 3
+    wb.save(tmp_path / "book.xlsx")
+    assert sorted(h.Book(tmp_path / "book.xlsx").under) == [("表", 1, 2), ("表", 9, 3)]
