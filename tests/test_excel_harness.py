@@ -1129,7 +1129,7 @@ def test_the_copy_made_for_calculation_keeps_values_under_a_merge(tmp_path, monk
             b.writestr(n, x)
     assert h.main(["init", "book.xlsx"]) == 0
     p = h.Project(tmp_path)
-    got, how = h.values(p, p.build())
+    got, how = h.values(p.book_path, p.build())
     assert "LibreOffice" in how and got["表", 1, 3] == got["表", 1, 4] == 6
 
 
