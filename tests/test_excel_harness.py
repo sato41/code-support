@@ -1100,7 +1100,7 @@ def test_value_lost_under_a_merge_is_ng(merged, capsys):
     capsys.readouterr()
     assert h.main(["check"]) == 1
     out = capsys.readouterr().out
-    assert "結合の下に隠れていた値 1→0（表!B1。" in out and "NG 1 件" in out
+    assert "結合の下に隠れていた値 1 個（表!B1。" in out and "NG 1 件" in out
     assert h.main(["check", "--removed-ok", "本人: 隠れた値は要らない"]) == 0
 
 
@@ -1178,7 +1178,7 @@ def test_adding_rows_above_a_merge(tmp_path, monkeypatch, capsys, first, again, 
     capsys.readouterr()
     h.main(["check"])
     out = capsys.readouterr().out
-    assert ("結合の下に隠れていた値 1→0" in out) == lost
+    assert ("結合の下に隠れていた値 1 個" in out) == lost
     if not lost:
         assert h.Book(Path("book.xlsx")).cells["表", 6, 2] == 99
 
@@ -1208,6 +1208,72 @@ def test_new_value_under_a_merge_is_a_warning(merged, capsys):
     by_ai("import excel_harness\n", "wb.active.merged_cells.add('A5:B5'); wb.active['B5'] = 12345")
     h.main(["check"])
     assert "結合の下に隠れた値が増えた 1→2（見えないが式からは使われる）: 表!B5" in capsys.readouterr().out
+
+
+def lost(old, new, tmp_path):
+    """2つのブックを比べて、消えたと言うセル。"""
+    out = []
+    for name, wb in (("old", old), ("new", new)):
+        wb.save(tmp_path / f"{name}.xlsx")
+        out.append(h.Book(tmp_path / f"{name}.xlsx"))
+    return [h.a1(c) for c in h.lost_under(*out, h.moves(*out, h.changes(*out)))]
+
+
+def sheet(rows, *merges):
+    wb = openpyxl.Workbook()
+    wb.active.title = "表"
+    for r in rows:
+        wb.active.append(r)
+    for m in merges:
+        wb.active.merged_cells.add(m)
+    return wb
+
+
+@pytest.mark.parametrize("old, new, want", [
+    # 1つ消えて、別の1つが新しく隠れた。数は同じでも、消えたと言う
+    (([[None, 5, "=SUM(B1:B9)"], [], ["x", 7]], "A1:B1"), ([[None, None, "=SUM(B1:B9)"], [], ["x", 7]], "A1:B1", "A3:B3"), ["表!B1"]),
+    # 値を書き換えただけ。同じ行の見える値も変わった形を含む
+    (([["計", 5]], "A1:B1"), ([["計", 6]], "A1:B1"), []),
+    (([["計", 5]], "A1:B1"), ([["合計", 6]], "A1:B1"), []),
+    # 新しい日を上に足して、古い日が下から抜ける表
+    (([["1日", 11], ["2日", 12], ["3日", 13]], "A1:B1", "A2:B2", "A3:B3"), ([["0日", 10], ["1日", 11], ["2日", 12]], "A1:B1", "A2:B2", "A3:B3"), []),
+    # 結合の真上に行を足した。値は残っている。見出しを変えた形、結合を解いた形、式の参照も直した形
+    (([["計", 5]], "A1:B1"), ([[], ["計", 5]], "A2:B2"), []),
+    (([["計", 5]], "A1:B1"), ([[], ["合計", 5]], "A2:B2"), []),
+    (([["計", 5]], "A1:B1"), ([[], ["計", 5]],), []),
+    (([[None, 5, "=SUM(B1:B9)"]], "A1:B1"), ([[], [None, 5, "=SUM(B2:B10)"]],), []),
+    # 列を足した
+    (([["計"], [5]], "A1:A2"), ([[None, "計"], [None, 5]],), []),
+    # 行を足して、片方だけ消えた。元の番地には、もう片方の隠れた値が入っている（同じ値のこともある）
+    (([["計", 99], ["計2", 98]], "A1:B1", "A2:B2"), ([[], ["計", 99], ["計2"]], "A2:B2", "A3:B3"), ["表!B2"]),
+    (([["計", 99], ["計2", 99]], "A1:B1", "A2:B2"), ([[], ["計", 99], ["計2"]], "A2:B2", "A3:B3"), ["表!B2"]),
+    # 見出しも変えて、値は消えた。同じ値がほかの場所に入った形も
+    (([["計", 5]], "A1:B1"), ([["合計"]], "A1:B1"), ["表!B1"]),
+    (([["計", 5]], "A1:B1"), ([["計"], ["別", 5]], "A1:B1"), ["表!B1"]),
+    # 隠れた式
+    (([["計", "=C1*2", 3]], "A1:B1"), ([["計", None, 3]], "A1:B1"), ["表!B1"]),
+])
+def test_what_counts_as_lost_under_a_merge(tmp_path, old, new, want):
+    assert lost(sheet(*old), sheet(*new), tmp_path) == want
+
+
+@needs_office
+@pytest.mark.parametrize("first, body, rc", [("", "wb.active['H1'] = 'メモ'", 1), ("import excel_harness\n", "wb.active.unmerge_cells('A1:B1')", 0)])
+def test_check_does_not_stop_with_an_old_error_value(tmp_path, monkeypatch, capsys, first, body, rc):
+    """隠れた値が減ったことと、前からあるエラー値の式が重なっても、最後まで点検する。"""
+    monkeypatch.chdir(tmp_path)
+    shutil.copy(h.__file__, tmp_path)
+    wb = merged_book()
+    wb.active["E1"], wb.active["E2"] = 0, "=1/E1"
+    wb.save("book.xlsx")
+    assert h.main(["init", "book.xlsx"]) == 0
+    spec("- 範囲: 表!*", "- 範囲: 表!*\n- 確認: なし（試験）")
+    by_ai(first, body)
+    h.main(["confirm", "R1", "メモか結合の解除だけ"])
+    capsys.readouterr()
+    assert h.main(["check"]) == rc
+    out = capsys.readouterr().out
+    assert "前の版から同じエラー値のままの式 1 個" in out and ("結合の下に隠れていた値 1 個" in out) == bool(rc)
 
 
 @needs_office

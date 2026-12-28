@@ -1091,6 +1091,40 @@ def left_behind(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Ce
     return out
 
 
+def lost_under(old: Book, new: Book, gone: dict[Cell, Cell]) -> list[Cell]:
+    """結合の下に隠れていて、消えた値。書き換えた値、行や列と一緒に移った値、結合を解いて見えるようになった値は入れない。"""
+    def shape(b: Book, c: Cell) -> tuple:
+        return c[0], pattern(b.formulas[c], c[1], c[2]) if c in b.formulas else repr(b.cells[c])
+
+    def fewer(a, b) -> collections.Counter:
+        return collections.Counter(shape(old, c) for c in a) - collections.Counter(shape(new, c) for c in b)
+    fewer_hidden, fewer_all = fewer(old.under, new.under), fewer(old.cells, new.cells)
+    doubt = [c for c in old.under if c not in gone and (shape(old, c) in fewer_hidden or shape(old, c) in fewer_all)]
+    if not doubt:
+        return []
+    hidden, still = set(old.under), set(new.under)
+    lines: dict[tuple, list[Cell]] = collections.defaultdict(list)      # 同じ行と同じ列の、見えている値
+    for c in old.cells:
+        if c not in hidden and c not in old.formulas:
+            lines[c[0], c[1], None].append(c)
+            lines[c[0], None, c[2]].append(c)
+    steps = [(0, 0), *((k * s, 0) for k in range(1, 31) for s in (1, -1)), *((0, k * s) for k in range(1, 11) for s in (1, -1))]
+    out = []
+    for c in doubt:
+        at = []      # 同じ行（列）の見えている値がそろっている所。行を足したなら、隠れた値もそこにあるはず
+        for dr, dc in steps:
+            line = lines.get((c[0], None, c[2]) if dc else (c[0], c[1], None), [])
+            if line and all(new.cells.get((x[0], x[1] + dr, x[2] + dc)) == old.cells[x] for x in line):
+                at.append((c[0], c[1] + dr, c[2] + dc))
+        if at:      # そこに何か入っていれば、残っているか、書き換えただけ
+            bad = not all(d in new.cells for d in at) and (shape(old, c) in fewer_all or all(new.cells.get(d) != old.cells[c] for d in at))
+        else:
+            bad = shape(old, c) in fewer_hidden if c not in new.cells else c not in still and shape(old, c) in fewer_all
+        if bad:
+            out.append(c)
+    return out
+
+
 def two(a, b) -> str:
     """前 → 後。長くて初めが同じなら、違う所の前後だけを出す。"""
     p, q = str(a), str(b)
@@ -1491,15 +1525,9 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     flat = [c for c in ch if c in old.formulas and c in book.cells and c not in book.formulas and c not in gone]
     if flat:
         lost.append(f"値に変わった式 {len(flat)} 個（{some(flat, 3)}）")
-    if len(book.under) < len(old.under):      # 結合を解いて見えるようになっただけなら、値は残っている
-        def shape(b, c):
-            return c[0], pattern(b.formulas[c], c[1], c[2]) if c in b.formulas else repr(b.cells[c])
-        fewer = collections.Counter(shape(old, c) for c in old.cells) - collections.Counter(shape(book, c) for c in book.cells)
-        still = {c for c in book.under if old.cells.get(c) == book.cells[c]}
-        # 行を足すと番地がずれ、元の番地に別の値が入る。そこは、同じ値がシートから減ったかで見る
-        if gone := [c for c in old.under if c not in book.cells or c not in still and shape(old, c) in fewer]:
-            lost.append(f"結合の下に隠れていた値 {len(old.under)}→{len(book.under)}（{some(gone, 3)}。見えないが式からは使われる。{KEEP_UNDER.format(stem=Path(__file__).stem)}）")
-    elif len(book.under) > len(old.under):
+    if dropped := lost_under(old, book, gone):
+        lost.append(f"結合の下に隠れていた値 {len(dropped)} 個（{some(dropped, 3)}。見えないが式からは使われる。{KEEP_UNDER.format(stem=Path(__file__).stem)}）")
+    if len(book.under) > len(old.under):
         warn.append(f"結合の下に隠れた値が増えた {len(old.under)}→{len(book.under)}（見えないが式からは使われる）: {some([c for c in book.under if c not in old.under] or book.under, 3)}")
     if lost:
         text = "前の合格版から失われたもの: " + "、".join(lost)
