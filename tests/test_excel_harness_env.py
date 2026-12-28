@@ -72,15 +72,15 @@ def build(path):
     wb = openpyxl.Workbook()
     a = wb.active
     a.title = "入力"
-    a.append(["品目", "単価", "数量"])
+    a.append(["品目", "基準値", "数量"])
     for i in range(1, 6):
         a.append([f"品{i}", i * 10, i])
-    b = wb.create_sheet("損益")
-    b.append(["品目", "金額"])
+    b = wb.create_sheet("集計")
+    b.append(["品目", "小計"])
     for i in range(2, 7):
         b.append([f"=入力!A{i}", f"=入力!B{i}*入力!C{i}"])
     b["B8"] = "=SUM(B2:B6)"
-    wb.create_sheet("まとめ")["B1"] = "=損益!B8*1.1"
+    wb.create_sheet("まとめ")["B1"] = "=集計!B8*1.1"
     wb.save(path)
 '''
 
@@ -146,7 +146,7 @@ class Work:
         p.write_text(s, encoding="utf-8")
 
     def expect_values(self):
-        self.add_line("R2", "- 確認: 損益!B8 = 550")
+        self.add_line("R2", "- 確認: 集計!B8 = 550")
         self.add_line("R3", "- 確認: まとめ!B1 = 605 ± 0.001")
         for i in ("R2", "R3"):
             self.run("confirm", i, "手計算で確かめた", code=0)
@@ -195,7 +195,7 @@ def test_all_commands_stay_inside_work_folder(work, use_py):
         work.run("init", "book.xlsx", code=0)
     first = {"0001_book.xlsx", "0001_spec.md", "state.json", "LOG.md"} | ({"0001_make.py"} if use_py else set())
     assert {p.name for p in work.history.iterdir()} == first
-    work.run("brief", "単価を見直す", code=0)
+    work.run("brief", "基準値を見直す", code=0)
     work.run("impact", code=0)
     work.expect_values()
     work.run("check", code=0)
@@ -269,10 +269,10 @@ def test_validation_moved_to_another_sheet_is_shown(work):
 
     def change(wb):
         clear_dv(wb)
-        add_dv(wb, sheet="損益")
+        add_dv(wb, sheet="集計")
     work.edit(change)
     out = work.run("impact", code=0).stdout
-    assert re.search(r"^入力規則 (入力|損益)!B2:B6: .+ → .+$", out, re.M), out
+    assert re.search(r"^入力規則 (入力|集計)!B2:B6: .+ → .+$", out, re.M), out
     assert {"R1", "R2"} <= set(must_review(out))
 
 
@@ -294,13 +294,13 @@ def test_valid_validation_is_not_ng(work):
 def test_changed_defined_name_is_shown(work):
     def define(text):
         def change(wb):
-            wb.defined_names["税率"] = DefinedName("税率", attr_text=text)
-            wb["まとめ"]["B1"] = "=損益!B8*税率"
+            wb.defined_names["倍率"] = DefinedName("倍率", attr_text=text)
+            wb["まとめ"]["B1"] = "=集計!B8*倍率"
         return change
     started(work, define("1.1"))
     work.edit(define("1.08"))
     out = work.run("impact", code=0).stdout
-    assert re.search(r"^名前 税率: 1\.1 → 1\.08$", out, re.M), out
+    assert re.search(r"^名前 倍率: 1\.1 → 1\.08$", out, re.M), out
     assert "R3" in must_review(out)
 
 

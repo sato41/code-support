@@ -142,7 +142,10 @@ def edit(src, dst, part, *pairs):
     with zipfile.ZipFile(src) as a, zipfile.ZipFile(dst, "w") as b:
         for n in a.namelist():
             d = a.read(n)
+            if n == part:
+                d = d.replace(b" />", b"/>")      # lxml が無いと、openpyxl は「/>」の前に空白を入れて書く
             for old, new in pairs if n == part else ():
+                old = old.replace(b" />", b"/>")
                 assert old in d
                 d = d.replace(old, new)
             b.writestr(n, d)

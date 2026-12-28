@@ -8,12 +8,12 @@ from openpyxl.utils import get_column_letter as L
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.datavalidation import DataValidation
 
-SHEETS = ["入力", "損益", "1月", "集計 表", "Sum-Up", "まとめ", "Rates"]
+SHEETS = ["入力", "集計", "1月", "一覧 表", "Sum-Up", "まとめ", "Table"]
 ERR = "#DIV/0!"
 
 
 def q(sheet):
-    return sheet if sheet in ("入力", "損益", "まとめ", "Rates", "集計") else f"'{sheet}'"
+    return sheet if sheet in ("入力", "集計", "まとめ", "Table") else f"'{sheet}'"
 
 
 class Model:
