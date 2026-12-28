@@ -1353,6 +1353,9 @@ def test_find_a_cell_address_and_layout_of_a_range(proj, capsys):
     h.main(["brief", "--find", "B8"])
     out = capsys.readouterr().out
     assert "まとめ!A1" in out and "まとめ!A3" in out and "まとめ!A2" not in out
+    h.main(["brief", "--find", "集計!B8"])
+    out = capsys.readouterr().out
+    assert "「集計!B8」 3 か所" in out and "まとめ!A1" in out and "まとめ!A3" in out and "まとめ!B1" in out      # 文1つと、見ている式2つ
     h.main(["brief", "--cell", "まとめ!A1:B6"])
     assert "結合 A5:B5" in capsys.readouterr().out
     h.main(["brief", "--cell", "集計!D1:E9"])

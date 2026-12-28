@@ -110,7 +110,7 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
 - LibreOffice 24.2 が計算できない関数は使わない: XLOOKUP・XMATCH・FILTER・SORT・UNIQUE・SEQUENCE・LET・LAMBDA・TEXTSPLIT・VSTACK など。
   代わりに INDEX+MATCH・SUMIFS・COUNTIFS・SUMPRODUCT・AGGREGATE や、途中の計算を置く列を使う。
 - 行や列を足す・抜くときは、まず表の外か空いた行で済まないかを考える。openpyxl の insert_rows・delete_rows は、式の参照・結合・条件付き書式・
-  入力規則・グラフの位置を直さない。使うなら全部を自分で直し、ほかのシートの式と、説明文の中のセル番地も `brief --find H14` で探して直す。
+  入力規則・グラフの位置を直さない。使うなら全部を自分で直し、ほかのシートの式と、説明文の中のセル番地も `brief --find 集計!H14`（シートつきなら、そのセルを見ている式と文だけ）で探して直す。
   結合・条件付き書式・グラフの場所は `brief --cell` の最後に出る。横に別の表が並んでいるときは、行全体でなく、その表の列だけを移す。
 - NG を消すために「確認」の値・設計書・点検を緩めない。直せないときは、そのまま本人に伝える。
 - 入力の値が変わって「確認」が合わなくなったときだけは、「確認」を新しい値に書き換えてよい。ブックの計算結果を写さず、新しい入力から
@@ -1802,7 +1802,13 @@ def search(book: Book, items: list[Item], words: list[str], formulas: bool = Fal
     out = {}
     for w in words:
         m = re.fullmatch(r"([A-Za-z]{1,3})(\d+)", w)
-        if m:      # セル番地: H1 で H10 や AH1 に当たらないようにし、$H$1 には当てる
+        at = parse_ref(w, None) if "!" in w else None
+        if at and at[0] in book.sheets and at[1:3] == at[3:5]:      # シートつきの番地: そのセルを見ている式と、シート名と番地の両方が出てくる文
+            rx = re.compile(rf"(?<![A-Za-z0-9$])\$?{get_column_letter(at[2])}\$?{at[1]}(?!\d)", re.I)
+            users, _ = book.graph()
+            out[w] = sorted({c for b, cs in users.items() if inside(at[:3], b) for c in cs}
+                            | {c for c, t in texts if c not in book.formulas and at[0].lower() in t and rx.search(t)})
+        elif m:      # セル番地: H1 で H10 や AH1 に当たらないようにし、$H$1 には当てる
             rx = re.compile(rf"(?<![A-Za-z0-9$])\$?{m[1]}\$?{m[2]}(?!\d)", re.I)
             out[w] = sorted(c for c, t in texts if rx.search(t))
         else:
