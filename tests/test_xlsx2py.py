@@ -332,3 +332,32 @@ def test_plain_cells_with_values_and_rows_without_a_number_keep_their_own_look(t
     with zipfile.ZipFile(tmp_path / "again.xlsx") as z:
         body = z.read(SHEET)
     assert re.search(rb'<c r="A3" s="[1-9]', body) and re.search(rb'<row r="6"[^>]* customFormat="1"', body)
+
+
+def test_values_and_looks_hidden_under_a_merge_survive(tmp_path):
+    """結合の下に隠れた値は、見えないが式からは使われる。消えると合計が変わる。"""
+    from openpyxl.styles import Border, PatternFill, Side
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"], ws["B1"], ws["C1"], ws["A2"], ws["B2"], ws["E4"] = 1, 5, "=SUM(A1:B1)", "字", "=A1*2", 9
+    ws["B1"].border, ws["B2"].number_format = Border(right=Side("thick")), "0.00"
+    ws.row_dimensions[4].fill = PatternFill("solid", fgColor="FFFF00")
+    for a in ("A1:B1", "A2:B2", "A4:D4", "G1:XFD1048576"):      # merge_cells だと下の値が消える
+        ws.merged_cells.add(a)
+    wb.save(tmp_path / "book.xlsx")
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
+    lines = (tmp_path / "make.py").read_text(encoding="utf-8").splitlines()
+    assert [x.strip() for x in lines if "merged_cells.add" in x] == [
+        "ws.merged_cells.add('A1:B1')      # 下に隠れた値がある: B1", "ws.merged_cells.add('A2:B2')      # 下に隠れた値がある: B2",
+        "ws.merged_cells.add('A4:D4')", "ws.merged_cells.add('G1:XFD1048576')"]
+    subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True)
+    with zipfile.ZipFile(tmp_path / "again.xlsx") as z:
+        body = z.read(SHEET)
+    b1 = re.search(rb'<c r="B1".*?</c>', body)[0]
+    assert b"<v>5</v>" in b1 and b' s="' in b1 and b"<f>A1*2</f>" in body and b'<mergeCell ref="A1:B1"' in body
+    # 消えたら黙らない
+    sys.path.insert(0, str(TOOL.parent))
+    import xlsx2py
+    edit(tmp_path / "again.xlsx", tmp_path / "lost.xlsx", SHEET, (b1, b1.replace(b"<v>5</v>", b"")))
+    assert xlsx2py.diff(tmp_path / "book.xlsx", tmp_path / "lost.xlsx") == ["Sheet: 値・式 1 か所（B1）"]

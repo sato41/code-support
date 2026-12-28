@@ -17,7 +17,6 @@ import zipfile
 from pathlib import Path
 
 import openpyxl
-from openpyxl.cell.cell import MergedCell
 from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.descriptors import Alias
 from openpyxl.descriptors.serialisable import Serialisable
@@ -26,6 +25,7 @@ from openpyxl.styles.proxy import StyleProxy
 from openpyxl.utils import get_column_letter as CL
 from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.worksheet._reader import WorksheetReader, WorkSheetParser
+from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
 from openpyxl.worksheet.dimensions import RowDimension
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 from openpyxl.xml.functions import tostring
@@ -139,7 +139,13 @@ def bind_hyperlinks(self, inner=WorksheetReader.bind_hyperlinks):
             c.value = None
 
 
-WorkSheetParser.parse_row, WorksheetReader.bind_hyperlinks = parse_row, bind_hyperlinks
+def bind_merged_cells(self):
+    """openpyxl は、結合の左上以外の値と書式を読むときに捨てる。Excel では隠れて見えないだけで、式からは使われるので残す。"""
+    if self.parser.merged_cells:
+        self.ws.merged_cells = MultiCellRange([CellRange(m.ref) for m in self.parser.merged_cells.mergeCell])
+
+
+WorkSheetParser.parse_row, WorksheetReader.bind_hyperlinks, WorksheetReader.bind_merged_cells = parse_row, bind_hyperlinks, bind_merged_cells
 
 
 class Code:
@@ -237,10 +243,7 @@ def look(code, x):
 
 
 def sheet(ws, code, styles, lost):
-    L, cells = [], {}
-    for (r, c), cell in ws._cells.items():
-        if not isinstance(cell, MergedCell):
-            cells[r, c] = cell
+    L, cells = [], dict(ws._cells)
     done, puts, fills, special, empty = set(), {}, [], [], 0
     formula = lambda x: x is not None and x.data_type == "f" and isinstance(x.value, str)      # noqa: E731
     for r, c in sorted(cells, key=lambda k: (k[1], k[0])):                                  # 同じ式が下へ続く所をまとめる
@@ -321,7 +324,12 @@ def sheet(ws, code, styles, lost):
                 else:
                     ks.append([k, k])
         L += [f"look(ws.{n}_dimensions, {i}, {' '.join(str(a) if a == b else f'{a}:{b}' for a, b in ks)!r})" for i, ks in sorted(by.items())]
-    L += [f"ws.merge_cells({str(m)!r})" for m in sorted(ws.merged_cells.ranges, key=str)]
+    full = {k for k, c in cells.items() if c.value not in (None, "")}
+    for m in sorted(ws.merged_cells.ranges, key=str):                                       # merge_cells は結合の下の値を消すので使わない
+        small = (m.max_row - m.min_row + 1) * (m.max_col - m.min_col + 1) < len(full)
+        hid = sorted(k for k in (m.cells if small else full) if k in full and k != (m.min_row, m.min_col) and m.min_row <= k[0] <= m.max_row and m.min_col <= k[1] <= m.max_col)
+        note = "      # 下に隠れた値がある: " + " ".join(f"{CL(c)}{r}" for r, c in hid[:5]) + " ほか" * (len(hid) > 5)
+        L.append(f"ws.merged_cells.add({str(m)!r})" + note * bool(hid))
     for dv in ws.data_validations.dataValidation:
         L.append(f"ws.add_data_validation({code.obj(dv)})")
     for rng in ws.conditional_formatting:
@@ -467,8 +475,6 @@ def diff(a, b):
             u, v = (None if c is None or c.value == "" else c.value for c in (p, q))
             if code.obj(u) != code.obj(v) if not isinstance(u, DataTableFormula) else True:
                 n.setdefault("値・式", []).append(k)
-            if isinstance(p, MergedCell) or isinstance(q, MergedCell):
-                continue
             if shown(0, k) != shown(1, k):
                 n.setdefault("書式", []).append(k)
             if extra(p) != extra(q):
