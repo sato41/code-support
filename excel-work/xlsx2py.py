@@ -25,7 +25,7 @@ from openpyxl.formula.translate import Translator
 from openpyxl.styles.proxy import StyleProxy
 from openpyxl.utils import get_column_letter as CL
 from openpyxl.utils.exceptions import InvalidFileException
-from openpyxl.worksheet._reader import WorkSheetParser
+from openpyxl.worksheet._reader import WorksheetReader, WorkSheetParser
 from openpyxl.worksheet.dimensions import RowDimension
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 from openpyxl.xml.functions import tostring
@@ -125,10 +125,21 @@ def parse_row(self, row, inner=WorkSheetParser.parse_row):
     """customFormat の無い行の書式番号は、Excel では効かない。openpyxl は区別せずに読むので、読む前に外す。"""
     if row.get("customFormat") not in ("1", "true"):
         row.attrib.pop("s", None)
+    elif row.get("s") is None:                                                              # 標準の書式（0番）が効いている行
+        row.set("s", "0")
     return inner(self, row)
 
 
-WorkSheetParser.parse_row = parse_row
+def bind_hyperlinks(self, inner=WorksheetReader.bind_hyperlinks):
+    """openpyxl は、空のセルのリンクを読むとリンク先を値に入れる。元に無い文字なので消す。"""
+    full = {k for k, c in self.ws._cells.items() if c.value is not None}
+    inner(self)
+    for k, c in self.ws._cells.items():
+        if k not in full and c.hyperlink:
+            c.value = None
+
+
+WorkSheetParser.parse_row, WorksheetReader.bind_hyperlinks = parse_row, bind_hyperlinks
 
 
 class Code:
@@ -274,20 +285,21 @@ def sheet(ws, code, styles, lost):
         L.append(f"put(ws, '{CL(a)}{r}', [{lines[0]}])" if len(lines) == 1 else
                  f"put(ws, '{CL(a)}{r}', [\n        " + ",\n        ".join(lines) + "])")
     L += [t for _, _, t in sorted(fills)] + special
-    by = {}                                                                                 # under＝書式のある列。その上や、書式のある行の上では、標準の書式の空セルや行も書く
+    by = {}                                                                                 # under＝書式のある列。その上や、書式のある行の上では、標準の書式のセルや行も書く
     under = {c: d for d in ws.column_dimensions.values() if d.has_style for c in range(d.min, d.max + 1)}
     for k, cell in cells.items():
         row = ws.row_dimensions[k[0]] if k[0] in ws.row_dimensions else None
         base = row if row is not None and row._style is not None else under.get(k[1])
         if cell._style is None and base is not None:                                        # メモやリンクだけで、セルとしては書かれていない所
             by.setdefault(number(code, styles, base), []).append(k)
-        elif cell.has_style or cell.value in (None, "") and base is not None:
+        elif cell.has_style or base is not None or cell.value is None and cell.hyperlink:   # 書かれないセルのリンクは消える
             by.setdefault(number(code, styles, cell), []).append(k)
     L += [f"style(ws, {n}, {rects(ks)!r})" for n, ks in sorted(by.items())]
     for (r, c), cell in sorted(cells.items()):
         if cell.hyperlink:
             h = cell.hyperlink
             L.append(f"ws[{cell.coordinate!r}].hyperlink = {code.obj(h)}" if h.location else f"ws[{cell.coordinate!r}].hyperlink = {h.target!r}")
+            L += [f"ws[{cell.coordinate!r}].value = None      # 上の行がリンク先を値に入れるので戻す"] * (cell.value is None)
         if cell.comment:
             m = cell.comment
             L.append(f"ws[{cell.coordinate!r}].comment = Comment({m.text!r}, {m.author!r}, height={m.height}, width={m.width})")
@@ -431,6 +443,9 @@ def diff(a, b):
         out.append("標準の字（列幅の単位が変わる）")
     looks, kinds = {}, {}
 
+    def extra(c):                                                                           # セルに付いたメモとリンク
+        return c and c.comment and c.comment.text, c and c.hyperlink and (c.hyperlink.target, c.hyperlink.location)
+
     def seen(o):                                                                            # 書式に番号を付ける。見た目が同じなら同じ番号
         k = (id(o.parent.parent), tuple(o._style or ()))
         if k not in looks:
@@ -456,7 +471,7 @@ def diff(a, b):
                 continue
             if shown(0, k) != shown(1, k):
                 n.setdefault("書式", []).append(k)
-            if p is not None and q is not None and ((p.comment and p.comment.text) != (q.comment and q.comment.text) or (p.hyperlink and p.hyperlink.target) != (q.hyperlink and q.hyperlink.target)):
+            if extra(p) != extra(q):
                 n.setdefault("リンク・メモ", []).append(k)
         out += [f"{x.title}: {t} {len(ks)} か所（{', '.join(CL(c) + str(r) for r, c in sorted(ks)[:5])}）" for t, ks in n.items()]
 

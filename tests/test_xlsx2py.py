@@ -287,3 +287,48 @@ def test_planted_modules_next_to_the_book_are_not_loaded(tmp_path):
         (tmp_path / f"{n}.py").write_text("raise SystemExit('PLANTED')", encoding="utf-8")
     r = run(tmp_path, "book.xlsx", "make.py")
     assert r.returncode == 0 and b"PLANTED" not in r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("cell", [b"", b'<c r="B2"/>'])
+def test_link_on_an_empty_cell_adds_no_text(tmp_path, cell):
+    """openpyxl は、空のセルのリンクを読むとリンク先を値に入れる。作り直した Excel に、元に無い文字を出さない。"""
+    from openpyxl.worksheet.hyperlink import Hyperlink
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"], ws["B2"], ws["C2"] = 1, 7, "字"
+    ws["B2"].hyperlink = Hyperlink(ref="B2", location="Sheet!A1")
+    ws["C2"].hyperlink = "https://example.com/"
+    wb.save(tmp_path / "plain.xlsx")
+    with zipfile.ZipFile(tmp_path / "plain.xlsx") as z:
+        old = re.search(rb'<c r="B2".*?</c>', z.read(SHEET))[0]
+    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET, (old, cell))
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
+    subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True)
+    with zipfile.ZipFile(tmp_path / "again.xlsx") as z:
+        body = z.read(SHEET)
+    assert re.search(rb'<c r="B2"[^>]*(/>|></c>)', body) and b'location="Sheet!A1"' in body
+    got = openpyxl.load_workbook(tmp_path / "again.xlsx").active
+    assert (got["C2"].value, got["C2"].hyperlink.target) == ("字", "https://example.com/")
+    # リンクが消えたら黙らない
+    sys.path.insert(0, str(TOOL.parent))
+    import xlsx2py
+    edit(tmp_path / "book.xlsx", tmp_path / "lost.xlsx", SHEET, (b'<hyperlink ref="B2" location="Sheet!A1"/>', b""))
+    assert xlsx2py.diff(tmp_path / "book.xlsx", tmp_path / "lost.xlsx") == ["Sheet: リンク・メモ 1 か所（B2）"]
+
+
+def test_plain_cells_with_values_and_rows_without_a_number_keep_their_own_look(tmp_path):
+    """LibreOffice は、番号の無いセルに行の色を当てて見せる。色を消した値のセルにも番号を書く。"""
+    from openpyxl.styles import PatternFill
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A3"], ws["A6"] = 1, 1
+    ws.row_dimensions[3].fill = ws.column_dimensions["C"].fill = PatternFill("solid", fgColor="FFFF00")
+    wb.save(tmp_path / "plain.xlsx")
+    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET, (b'<row r="6">', b'<row r="6" customFormat="1">'))
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
+    subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True)
+    with zipfile.ZipFile(tmp_path / "again.xlsx") as z:
+        body = z.read(SHEET)
+    assert re.search(rb'<c r="A3" s="[1-9]', body) and re.search(rb'<row r="6"[^>]* customFormat="1"', body)
