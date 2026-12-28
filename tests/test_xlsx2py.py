@@ -1,5 +1,6 @@
 """xlsx2py.py のテスト。変換した .py が動き、同じ中身の Excel を作り直せることを確かめる。"""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -194,15 +195,18 @@ def test_diff_reports_a_lost_whole_column_look_but_not_a_plain_one(tmp_path):
     assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
 
 
-def test_row_look_that_is_not_in_force_is_reported(tmp_path):
+@pytest.mark.parametrize("flag", [b"", b' customFormat="0"'])
+def test_row_look_that_is_not_in_force_is_left_out(tmp_path, flag):
+    """customFormat の無い行の書式番号は、Excel では効かない。作り直した行に色を付けない。"""
     from openpyxl.styles import PatternFill
     wb = openpyxl.Workbook()
     wb.active["A1"] = 1
     wb.active.row_dimensions[3].fill = PatternFill("solid", fgColor="FFFF00")
     wb.save(tmp_path / "plain.xlsx")
-    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET, (b' customFormat="1"', b""))
+    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET, (b' customFormat="1"', flag))
     r = run(tmp_path, "book.xlsx", "make.py")
-    assert r.returncode == 1 and "効いていない行の書式 1 行" in r.stdout.decode("utf-8")
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
+    assert "FFFF00" not in (tmp_path / "make.py").read_text(encoding="utf-8")
 
 
 def test_print_options_libreoffice_spells_out_are_not_a_difference(tmp_path):
@@ -214,3 +218,72 @@ def test_print_options_libreoffice_spells_out_are_not_a_difference(tmp_path):
     edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET, (b'<printOptions ', b'<printOptions gridLinesSet="true" headings="false" '), (b"<headerFooter>", b'<headerFooter differentFirst="false" differentOddEven="false">'))
     r = run(tmp_path, "book.xlsx", "make.py")
     assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
+
+
+@pytest.mark.parametrize("old, new", [
+    (b"<headerFooter>", b'<headerFooter alignWithMargins="0">'),
+    (b"<headerFooter>", b'<headerFooter scaleWithDoc="0">'),
+    (b"<printOptions ", b'<printOptions gridLinesSet="0" '),
+])
+def test_print_options_that_do_matter_are_a_difference(tmp_path, old, new):
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    wb.active.oddHeader.center.text = "表"
+    wb.active.print_options.gridLines = True
+    wb.save(tmp_path / "plain.xlsx")
+    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET, (old, new))
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 1 and "Sheet: 印刷設定" in r.stdout.decode("utf-8")
+
+
+def test_all_six_parts_of_a_look_reach_every_column_of_a_band(tmp_path):
+    from openpyxl.styles import Alignment, Border, PatternFill, Protection, Side
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"], ws["D2"], ws["F9"] = 1, 7, 1
+    for d in (ws.column_dimensions["C"], ws.row_dimensions[7]):
+        d.font, d.fill, d.border, d.alignment, d.number_format, d.protection = Font(name="Arial", sz=9, b=True), PatternFill("solid", fgColor="FFFF00"), \
+            Border(left=Side("thin")), Alignment(horizontal="right"), "0.0%", Protection(locked=False)
+    ws.column_dimensions["C"].min, ws.column_dimensions["C"].max, ws.column_dimensions["C"].width = 3, 5, 20
+    wb.save(tmp_path / "plain.xlsx")
+    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET, (b'<c r="D2" t="n"><v>7</v></c>', b'<c r="D2"/>'))      # 束の2列目で色を消したセル
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
+    subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True)
+    got = openpyxl.load_workbook(tmp_path / "again.xlsx").active
+    for d in (got.column_dimensions["C"], got.row_dimensions[7]):
+        assert (d.font.name, d.font.sz, d.font.b, d.fill.fgColor.rgb, d.border.left.style, d.alignment.horizontal, d.number_format, d.protection.locked) == \
+            ("Arial", 9, True, "00FFFF00", "thin", "right", "0.0%", False)
+    assert (got.column_dimensions["C"].min, got.column_dimensions["C"].max) == (3, 5) and got._cells[2, 4].fill.fill_type is None
+
+
+def test_comment_where_no_cell_is_written(tmp_path):
+    """まだ何も入れていない所へのメモ。セルがファイルに無く、例外で止まっていた。色の付いた行の上なら、その色のまま。"""
+    from openpyxl.comments import Comment
+    from openpyxl.styles import PatternFill
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = 1
+    ws.row_dimensions[3].fill = PatternFill("solid", fgColor="FFFF00")
+    ws["B2"].comment, ws["B3"].comment = Comment("メモ", "x"), Comment("メモ", "x")
+    wb.save(tmp_path / "plain.xlsx")
+    with zipfile.ZipFile(tmp_path / "plain.xlsx") as z:
+        body = z.read(SHEET)
+    cells = [m for m in re.findall(rb'<c r="B[23]"[^>]*/>|<c r="B[23]"[^>]*></c>', body)]
+    assert len(cells) == 2
+    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET, *((c, b"") for c in cells))
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
+    subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True)
+    got = openpyxl.load_workbook(tmp_path / "again.xlsx").active
+    assert (got["B2"].comment.text, got["B2"].fill.fill_type, got["B3"].comment.text, got["B3"].fill.fgColor.rgb) == ("メモ", None, "メモ", "00FFFF00")
+
+
+def test_planted_modules_next_to_the_book_are_not_loaded(tmp_path):
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    wb.save(tmp_path / "book.xlsx")
+    for n in ("runpy", "json", "calendar", "openpyxl"):
+        (tmp_path / f"{n}.py").write_text("raise SystemExit('PLANTED')", encoding="utf-8")
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 0 and b"PLANTED" not in r.stdout + r.stderr
