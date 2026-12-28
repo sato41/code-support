@@ -1835,3 +1835,28 @@ def test_answer_that_differs_because_of_empty_text_is_unverified(tmp_path, monke
     h.main(["check"])
     out = capsys.readouterr().out
     assert out.count("Excel では合うかもしれない") == 2 and out.count("確認が合わない") == 1 and "確認が合わない「表!F1 = 9」" in out
+
+
+def test_runs_from_python_without_a_terminal(tmp_path):
+    """コマンド画面が無く、Python の中から呼ぶだけの環境（SKILL.md の 0 に書いた形）でも動く。"""
+    import subprocess
+    tool = Path(h.__file__)
+    shutil.copyfile(tool, tmp_path / tool.name)
+    code = """import os, sys
+class Out:
+    text = ""
+    def write(self, x): Out.text += x; return len(x)
+    def flush(self): pass
+real, sys.stdout = sys.stdout, Out()
+os.chdir(sys.argv[1]); sys.path.insert(0, ".")
+import excel_harness
+codes = [excel_harness.main(["brief", "まず中身を知る"]), excel_harness.main(["brief", "--id", "R1"])]
+sys.stdout = real
+assert codes == [0, 0] and "履歴を作った" in Out.text and Out.text.count("―― 終わり（1/1 ページ）") == 2, Out.text
+"""
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    wb.save(tmp_path / "book.xlsx")
+    r = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "history_state.json").exists() and (tmp_path / "spec.md").exists()
