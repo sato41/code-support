@@ -109,6 +109,8 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
    済んだと言われたら impact → check → save。それまでは「未完了」と報告する。
 - LibreOffice 24.2 が計算できない関数は使わない: XLOOKUP・XMATCH・FILTER・SORT・UNIQUE・SEQUENCE・LET・LAMBDA・TEXTSPLIT・VSTACK など。
   代わりに INDEX+MATCH・SUMIFS・COUNTIFS・SUMPRODUCT・AGGREGATE や、途中の計算を置く列を使う。
+- 行や列を足す・抜くときは、まず表の外か空いた行で済まないかを考える。openpyxl の insert_rows・delete_rows は、式の参照・結合・条件付き書式・
+  入力規則・グラフの位置を直さない。使うなら全部を自分で直し、ほかのシートの式と、説明文の中のセル番地も brief --find で探して直す。
 - NG を消すために「確認」の値・設計書・点検を緩めない。直せないときは、そのまま本人に伝える。
 - 入力の値が変わって「確認」が合わなくなったときだけは、「確認」を新しい値に書き換えてよい。ブックの計算結果を写さず、新しい入力から
   自分で計算し直し、計算の過程を confirm に書く。式も変えたときは、先に元の式のまま、新しい入力で合うことを確かめる。
@@ -815,6 +817,7 @@ class Project:
             raise Stop("このフォルダはまだ始めていない。先に init する") from None
         self.book_path = root / self.state["book"]
         self.source = root / self.state["py"] if self.state.get("py") else None
+        self._before: tuple | None = None
         self.vals: dict[Cell, object] | None = None      # check が計算した結果
 
     def write_state(self) -> None:
@@ -942,6 +945,18 @@ class Project:
         except (OSError, ValueError, KeyError, EOFError):
             return None
 
+    def before(self) -> tuple[dict[Cell, object] | None, str]:
+        """前の合格版の計算結果。残したものが使えなければ計算し直す。今日の日付や乱数を使うブックは、いつも計算し直す。"""
+        if self._before is None:
+            old = self.base_book
+            got = None if any(VOLATILE.search(f) for f in old.formulas.values()) else self.results()
+            how = ""
+            if got is None:
+                vals, how = values(self.base(), old)
+                got = None if vals is None else {c: plain_result(vals.get(c)) for c in old.formulas}
+            self._before = got, how
+        return self._before
+
     def last_results(self) -> tuple[dict[Cell, object], str]:
         """今のブックを最後に check したときの計算結果。ブックがそのあと変わっていたら、最後の合格版の結果。"""
         try:
@@ -1006,6 +1021,85 @@ def name_changes(old: Book, new: Book) -> list[str]:
             + [f"{k}の数: {a[k]} → {b[k]}" for a, b in [(parts(old.path), parts(new.path))] for k in a if a[k] != b[k] and k not in ("入力規則", "表")])
 
 
+def same_after_move(old: Book, new: Book, c: Cell, d: Cell) -> bool:
+    """old の c の式が、new の d へ移ったものか。参照は、そのままか、同じだけずれていて、見ている中身が変わっていないこと。"""
+    dr, dc = d[1] - c[1], d[2] - c[2]
+    try:
+        a, b = tokens(old.formulas[c]), tokens(new.formulas[d])
+    except Exception:
+        return False
+    if len(a) != len(b):
+        return False
+
+    def kept(x: Cell, y: Cell) -> bool:
+        p, q = old.cells.get(x), new.cells.get(y)
+        return p == q or (x in old.formulas and y in new.formulas)
+    for (k1, s1, v1), (k2, s2, v2) in zip(a, b):
+        if (k1, s1) != (k2, s2):
+            return False
+        if (k1, s1) != ("OPERAND", "RANGE"):
+            if v1 != v2:
+                return False
+            continue
+        x, y = parse_ref(v1, c[0]), parse_ref(v2, d[0])
+        if not x or not y:
+            if v1 != v2:
+                return False
+            continue
+        if x[0].lower() != y[0].lower():
+            return False
+        ends = [((x[1], x[2]), (y[1], y[2])), ((x[3], x[4]), (y[3], y[4]))]
+        if any(q not in (p, (p[0] + dr, p[1] + dc)) for p, q in ends):
+            return False
+        if x[1:3] == x[3:5] and y[1:3] == y[3:5] and not kept((x[0], x[1], x[2]), (x[0], y[1], y[2])):
+            return False
+    return True
+
+
+def moves(old: Book, new: Book, ch: dict[Cell, tuple]) -> dict[Cell, Cell]:
+    """行や列を足したり抜いたりして移っただけのセル。元 → 先。"""
+    out: dict[Cell, Cell] = {}
+    good: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    steps = [(k * s, 0) for k in range(1, 31) for s in (1, -1)] + [(0, k * s) for k in range(1, 11) for s in (1, -1)]
+    for c in sorted(c for c in ch if c in old.formulas):
+        tried = [k for k, _ in good[c[0]].most_common(3)]
+        for dr, dc in [*tried, *(x for x in steps if x not in tried)] if len(good[c[0]]) or len(out) < 1 or c in new.cells else tried:
+            d = (c[0], c[1] + dr, c[2] + dc)
+            if d in ch and d in new.formulas and same_after_move(old, new, c, d):
+                out[c] = d
+                good[c[0]][(dr, dc)] += 1
+                break
+    for sheet, count in good.items():      # 同じだけずれた、値と文字
+        for dr, dc in count:
+            for c in ch:
+                d = (c[0], c[1] + dr, c[2] + dc)
+                if c[0] == sheet and c not in out and c in old.cells and c not in old.formulas and d in ch and old.cells[c] == new.cells.get(d):
+                    out[c] = d
+    return out
+
+
+def left_behind(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Cell]) -> dict[Cell, Cell]:
+    """中身が移ったのに、元の場所を見たままの式 → 元の場所。"""
+    out = {}
+    if gone:
+        for c, f in new.formulas.items():
+            if c not in ch and c in old.formulas:
+                for b in new.refs(c)[0]:
+                    x = b[:3]
+                    if b[1:3] == b[3:5] and x in gone:
+                        out[c] = x
+    return out
+
+
+def two(a, b) -> str:
+    """前 → 後。長くて初めが同じなら、違う所の前後だけを出す。"""
+    p, q = str(a), str(b)
+    if min(len(p), len(q)) > 60 and p[:60] == q[:60]:
+        k = next((n for n, (x, y) in enumerate(zip(p, q)) if x != y), min(len(p), len(q)))
+        return f"…{short(p[max(0, k - 25):], 90)} → …{short(q[max(0, k - 25):], 90)}"
+    return f"{short(a)} → {short(b)}"
+
+
 def short(v, n: int = 90) -> str:
     s = "（空）" if v is None else str(v).replace("\n", "⏎")
     return s if len(s) <= n else s[:n] + "…"
@@ -1017,7 +1111,7 @@ def show_changes(ch: dict[Cell, tuple], limit: int) -> list[str]:
         fa, fb = formula_of(a), formula_of(b)
         return (pattern(fa, c[1], c[2]) if fa else a if a is None else "値",
                 pattern(fb, c[1], c[2]) if fb else b if b is None else "値", bool(fa or fb) or c)
-    rows = [f"{box_text(b)}{f'（{len(m)}セル）' if len(m) > 1 else ''}: {short(ch[m[0]][0])} → {short(ch[m[0]][1])}"
+    rows = [f"{box_text(b)}{f'（{len(m)}セル）' if len(m) > 1 else ''}: {two(*ch[m[0]])}"
             for b, m in groups(ch, kind)]
     return rows[:limit] + ([f"…ほか {len(rows) - limit} か所（diff --all で全部）"] if len(rows) > limit else [])
 
@@ -1117,33 +1211,41 @@ def result_text(v) -> str:
 
 def label(book: Book, c: Cell) -> str:
     """そのセルが何の数字かの手がかり（同じ行の左、無ければ同じ列の上にある文字）。"""
-    near = [(c[0], c[1], k) for k in range(c[2] - 1, max(0, c[2] - 13), -1)] + [(c[0], k, c[2]) for k in range(c[1] - 1, max(0, c[1] - 41), -1)]
-    return next((f"（{short(book.cells[x], 24)}）" for x in near if isinstance(book.cells.get(x), str) and x not in book.formulas
-                 and not book.cells[x].startswith("{")), "")
+    for line in ([(c[0], c[1], k) for k in range(c[2] - 1, max(0, c[2] - 13), -1)], [(c[0], k, c[2]) for k in range(c[1] - 1, max(0, c[1] - 41), -1)]):
+        empty = 0
+        for x in line:
+            v = book.cells.get(x)
+            empty = empty + 1 if v is None else 0
+            if empty > 1:      # 空きが続いたら、別の表
+                break
+            if isinstance(v, str) and x not in book.formulas and not v.startswith("{"):
+                return f"（{short(v, 24)}）"
+    return ""
 
 
 def result_changes(p: Project, book: Book, items: list[Item], vals: dict[Cell, object]) -> tuple[list[str], list[str]]:
     """前の合格版と比べて結果が変わった式。(画面と LOG に出す行, 全部の行)"""
     old = p.base_book
-    moving = any(VOLATILE.search(f) for f in book.formulas.values())
-    if not moving and old.fingerprint() == book.fingerprint():
-        return [], []
-    before = None if moving else p.results()      # 今日の日付や乱数を使うブックは、残した結果でなく、いま計算し直した結果と比べる
     since = "前の合格版" if any(v["kind"] == "合格" for v in p.state["versions"]) else "始めたときの状態（正しさは未確認）"
+    if not any(VOLATILE.search(f) for f in book.formulas.values()) and old.fingerprint() == book.fingerprint():
+        return [], []
+    before, how = p.before()
     if before is None:
-        got, how = values(p.base(), old)
-        if got is None:
-            return [f"結果が変わった数字: {since}と比べられない（前の版の{how}）"], []
-        before = {c: plain_result(got.get(c)) for c in old.formulas}
+        return [f"結果が変わった数字: {since}と比べられない（前の版の{how}）"], []
     blind = unknown_to_office(book) | unknown_to_office(old)
+    gone = moves(old, book, changes(old, book))
+    back, still = {d: c for c, d in gone.items()}, 0
     moved = {}
     for c in sorted((book.formulas.keys() | old.formulas.keys()) - blind):
         a, b = before[c] if c in before else plain_result(old.cells.get(c)), plain_result(vals.get(c))
         same_number = isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a - b) <= 1e-9 * max(1, abs(a), abs(b))
         if a != b and not same_number:
+            if c in back and before.get(back[c]) == b or c in gone and c not in book.formulas:      # 移っただけで、結果は同じ
+                still += c in back
+                continue
             moved[c] = (a, b)
     if not moved:
-        return [f"結果が変わった数字: なし（式や値は変わったが、計算結果は{since}と同じ）"], []
+        return [f"結果が変わった数字: なし（式や値は変わったが、計算結果は{since}と同じ）" + (f"。場所が移っただけで結果は同じ式が {still} 個" if still else "")], []
 
     def line(c):
         return f"{a1(c)}{label(book, c)}: {result_text(moved[c][0])} → {result_text(moved[c][1])}"
@@ -1152,7 +1254,7 @@ def result_changes(p: Project, book: Book, items: list[Item], vals: dict[Cell, o
         a, b = moved[c]
         size = abs(b - a) / max(abs(a), abs(b)) if isinstance(a, (int, float)) and isinstance(b, (int, float)) else 1
         return bool(book.dependents({c})), -size, c
-    rows, left = [f"結果が変わった数字 {len(moved)} 個（{since} → 今。狙いどおりかを見る）"], set(moved)
+    rows, left = [f"結果が変わった数字 {len(moved)} 個（{since} → 今。狙いどおりかを見る）" + (f"。ほかに、場所が移っただけで結果は同じ式が {still} 個" if still else "")], set(moved)
     to = links(book, items)
     for i in sorted(items, key=lambda i: any(i.id in x for x in to.values())):      # ほかの項目が使わない項目（まとめなど、最後に見るもの）を先に
         mine = [c for c in moved if c in left and any(inside(c, b) for b in i.boxes)]
@@ -1375,7 +1477,18 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     ch = changes(old, book)
     before, after = parts(p.base()), parts(p.book_path)
     lost = [f"{k} {before[k]}→{after[k]}" for k in before if after[k] < before[k]]
-    flat = [c for c in ch if c in old.formulas and c in book.cells and c not in book.formulas]
+    gone = moves(old, book, ch)
+    if gone:
+        steps = collections.Counter((c[0], d[1] - c[1], d[2] - c[2]) for c, d in gone.items())
+        warn.append("場所が移っただけのセル: " + "、".join(f"{s} {n} 個（{f'{abs(r)} 行{chr(19979) if r > 0 else chr(19978)}' if r else f'{abs(k)} 列{chr(21491) if k > 0 else chr(24038)}'}へ）"
+                                              for (s, r, k), n in steps.most_common(4)))
+    if behind := left_behind(old, book, ch, gone):
+        text = f"中身が移ったのに、元の場所を見たままの式 {len(behind)} 個: " + "、".join(f"{a1(c)}（{a1(x)} は {a1(gone[x])} へ移った）" for c, x in sorted(behind.items())[:4])
+        if removed_ok:
+            warn.append(f"{text}（わざと: {removed_ok}）")
+        else:
+            ng.append(f"{text}。参照を移った先へ直す")
+    flat = [c for c in ch if c in old.formulas and c in book.cells and c not in book.formulas and c not in gone]
     if flat:
         lost.append(f"値に変わった式 {len(flat)} 個（{some(flat, 3)}）")
     if len(book.under) < len(old.under):      # 結合を解いて見えるようになっただけなら、値は残っている
@@ -1450,8 +1563,16 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             if "LibreOffice" in how and (days := [c for c, f in book.formulas.items() if re.search(r'TEXT\(.*"[^"]*(aaa|ddd)', f, re.I)]):
                 warn.append(f"曜日の文字は LibreOffice と Excel で違うことがある（日本語の曜日が英語になる）: {some(days)}")
             fine = [c for c in bad if any(inside(c, b) for i in items for b in i.errors_ok)]
+            mine = p.source is None or any(v["kind"] == "合格" for v in p.state["versions"])      # .py で作り始めたばかりのブックのエラーは、AI が作ったもの
+            if mine and set(bad) - set(fine) and (before := p.before()[0]):
+                back = {d: c for c, d in gone.items()}
+                was = [c for c in set(bad) - set(fine) if before.get(back.get(c, c)) == vals[c]]
+                if was:
+                    kinds = "、".join(f"{k} {n}" for k, n in collections.Counter(vals[c] for c in was).items())
+                    warn.append(f"前の版から同じエラー値のままの式 {len(was)} 個（{kinds}）: {some(was)}。新しく出たものではないので止めない")
+                    bad = [c for c in bad if c not in set(was)]
             if len(bad) > len(fine):
-                ng.append(f"エラー値の式 {len(bad) - len(fine)} 個（{how}）: {some(set(bad) - set(fine))}。"
+                ng.append(f"新しく出たエラー値の式 {len(bad) - len(fine)} 個（{how}）: {some(set(bad) - set(fine))}。"
                           f"出てよい場所なら {SPEC} に「- エラー可: 範囲」を書く")
             if fine:
                 warn.append(f"「エラー可」の範囲のエラー値 {len(fine)} 個")
