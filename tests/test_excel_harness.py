@@ -1689,7 +1689,6 @@ def sheet_xml(name="book.xlsx"):
 @needs_office
 @pytest.mark.parametrize("cells, want, mark", [
     ((SPILL,), "スピルの式が、決まった範囲だけの配列の式になった", 'cm="1"'),
-    ((EMPTY, '<c r="E1"><f>COUNTA(A1:B3)</f></c>'), "が入ったセルが全部、空のセルになった", "<t></t>|<t/>|<t />"),
     ((YOMI, '<c r="E1"><f>PHONETIC(A1)</f></c>'), "ふりがなが消えた", '<rPh sb="1" eb="2"><t>キョウ</t></rPh><phoneticPr fontId="0" type="Hiragana"'),
 ])
 def test_things_openpyxl_drops_are_ng_and_kept_by_import(tmp_path, monkeypatch, capsys, cells, want, mark):
@@ -1737,29 +1736,27 @@ def test_empty_text_written_by_ai_is_an_empty_cell(tmp_path, monkeypatch):
 @pytest.mark.parametrize("formula, want", [("SUM(A1:B3)", False), ("COUNTA(B:B)", True), ("B1", True), ("A2&amp;A3", False), ("SUM(A1:B3)+B1", True)])
 def test_empty_text_matters_only_when_a_formula_sees_it(tmp_path, monkeypatch, formula, want):
     monkeypatch.chdir(tmp_path)
-    raw_book("old.xlsx", EMPTY, f'<c r="E1"><f>{formula}</f></c>')
-    raw_book("new.xlsx", '<c r="B1"/>', f'<c r="E1"><f>{formula}</f></c>')
-    got = h.lost_marks(h.Book(Path("old.xlsx")), h.Book(Path("new.xlsx")))
-    assert [cells for _, cells, _ in got] == ([[("表", 1, 2)]] if want else [])
+    raw_book("book.xlsx", EMPTY, f'<c r="E1"><f>{formula}</f></c>')
+    book = h.Book(Path("book.xlsx"))
+    assert h.seen_blanks(book, book.blanks) == (([("表", 1, 2)], [("表", 1, 5)]) if want else ([], []))
 
 
-@pytest.mark.parametrize("new, want", [
-    (["x", None, 1, "y"], ["表!B1"]),                       # 普通に保存した
-    ([None, "x", None, 1, "y"], ["表!B1"]),                 # 左に列も足した
-    ([], []),                                               # 行ごと消した
-    (["新しい", None, 2, "z"], []),                         # 値を入れ替えた
-    (["x", 7, 1, "y"], []),                                 # 値を入れた
-    (["x", "=C1*2", 1, "y"], []),                           # 式を入れた
-])
-def test_empty_text_replaced_or_deleted_is_not_a_loss(tmp_path, monkeypatch, new, want):
-    monkeypatch.chdir(tmp_path)
-    wb = sheet([["x", 5, 1, "y"], [], ["=COUNTA(A1:E1)"]])
-    wb.active["B1"]._value, wb.active["B1"].data_type = h.Kept(""), "s"
-    wb.save("old.xlsx")
-    sheet([new, [], ["=COUNTA(A1:E1)"]]).save("new.xlsx")
-    old = h.Book(Path("old.xlsx"))
-    assert old.blanks == [("表", 1, 2)]
-    assert [h.a1(c) for _, cells, _ in h.lost_marks(old, h.Book(Path("new.xlsx"))) for c in cells] == want
+@needs_office
+def test_lost_empty_text_is_a_warning_not_ng(tmp_path, monkeypatch, capsys):
+    """わざと列ごと消したのと、普通の openpyxl で落ちたのは、後からは見分けられない。NG にすると、わざと消した人が止まる。"""
+    for first, body, told in (("", "wb.active['H1'] = 'メモ'", True), ("import excel_harness\n", "wb.active.delete_cols(2)", True), ("import excel_harness\n", "wb.active['H1'] = 'メモ'", False)):
+        d = tmp_path / str(len(list(tmp_path.iterdir())))
+        d.mkdir()
+        monkeypatch.chdir(d)
+        shutil.copy(h.__file__, d)
+        raw_book("book.xlsx", EMPTY, '<c r="E1"><f>COUNTA(A1:B3)</f></c>')
+        assert h.main(["init", "book.xlsx"]) == 0
+        by_ai(first, body)
+        capsys.readouterr()
+        h.main(["check"])
+        out = capsys.readouterr().out
+        assert ('注意  空の文字（""）が入ったセル 1 個が、1つも無くなった（表!B1' in out) == told, (first, body)
+        assert "失われたもの" not in out
 
 
 def spill_book(name, spills, arrays):

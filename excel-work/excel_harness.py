@@ -1362,33 +1362,6 @@ def seen_blanks(book: Book, blanks: list[Cell]) -> tuple[list[Cell], list[Cell]]
     return sorted(hit), users
 
 
-def lost_blanks(old: Book, new: Book) -> list[Cell]:
-    """空の文字が入っていて、空のセルになった所。全部消えたときだけ見る（一部だけなら、値を入れたか、わざと消した）。"""
-    if new.blanks or not old.blanks:
-        return []
-    lines = []
-    for b in (old, new):      # 行ごとの、見えている値の並び
-        d: dict[tuple, list] = collections.defaultdict(list)
-        for c in sorted(b.cells):
-            if c not in b.formulas:
-                d[c[:2]].append(b.cells[c])
-        lines.append(d)
-
-    @functools.lru_cache(maxsize=None)
-    def moved(s: str, r: int) -> int | None:
-        """この行が何行ずれたか。ほかの値が入れ替わったか、行が無くなったなら None。"""
-        want = lines[0].get((s, r), [])
-        for k in (0, *(k * x for k in range(1, 31) for x in (1, -1))) if want else (0,):
-            rest = iter(lines[1].get((s, r + k), []))
-            if all(v in rest for v in want):      # 列を足しても、値の並びは変わらない
-                return k
-        return None
-    full = [collections.Counter(c[:2] for c in b.cells) for b in (old, new)]
-    # 行の中身が増えていなければ、その場所に入った値は、列がずれて来たもの
-    return [c for c in old.blanks if (k := moved(c[0], c[1])) is not None
-            and ((c[0], c[1] + k, c[2]) not in new.cells or full[1][c[0], c[1] + k] <= full[0][c[:2]])]
-
-
 def lost_marks(old: Book, new: Book) -> list[tuple[str, list[Cell], str]]:
     """openpyxl の普通の読み書きで落ちて、式の結果が変わるもの。（何が、場所、残し方）"""
     def body(b: Book, c: Cell) -> tuple:
@@ -1399,8 +1372,6 @@ def lost_marks(old: Book, new: Book) -> list[tuple[str, list[Cell], str]]:
         spill, plain_array = {body(old, c) for c in old.spills}, {body(old, c) for c in a}
         if gone := [c for c in b if body(new, c) in spill or c in old.spills and body(new, c) not in plain_array]:
             out.append(("スピルの式が、決まった範囲だけの配列の式になった", gone, KEEP_SPILL))
-    if hit := seen_blanks(new, lost_blanks(old, new))[0]:
-        out.append(('空の文字（""）が入ったセルが全部、空のセルになった。COUNTA や = で見ている式の結果が変わる', hit, KEEP))
     if any("PHONETIC(" in f.upper() for f in new.formulas.values()):
         now = {v for v in new.cells.values() if isinstance(v, str)}
         if gone := [c for t, cells in old.ruby.items() if t in now and t not in new.ruby for c in cells]:
@@ -1851,6 +1822,9 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     if dropped := lost_under(old, book, gone):
         lost.append(f"結合の下に隠れていた値 {len(dropped)} 個（{some(dropped, 3)}。見えないが式からは使われる。{KEEP_UNDER.format(stem=Path(__file__).stem)}）")
     lost += [f"{what}（{some(cells, 3)}。{how.format(stem=Path(__file__).stem)}）" for what, cells, how in lost_marks(old, book)]
+    # 消えたのか、わざと消したのかは、後から見ても分からない。NG にはせず知らせる
+    if old.blanks and not book.blanks and (seen := seen_blanks(book, old.blanks)[0]):
+        warn.append(f'空の文字（""）が入ったセル {len(old.blanks)} 個が、1つも無くなった（{some(seen, 3)}。COUNTA や = で見ている式の結果が変わる）。わざとでなければ戻す。{KEEP.format(stem=Path(__file__).stem)}')
     if len(book.under) > len(old.under):
         warn.append(f"結合の下に隠れた値が増えた {len(old.under)}→{len(book.under)}（見えないが式からは使われる）: {some([c for c in book.under if c not in old.under] or book.under, 3)}")
     if lost:
