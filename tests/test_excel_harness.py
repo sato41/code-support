@@ -989,3 +989,42 @@ def test_equal_and_not_equal_never_both_pass():
                 for width in ("", " ± 1", " ± 0..1"):
                     got = [h.run_test(f"計!A1 {sign} {side}{width}", {("計", 1, 1): a, ("計", 2, 1): b}, book) for sign in ("=", "<>", "<", ">=")]
                     assert got[0] or got[1], (a, b, side + width)
+
+
+@needs_office
+def test_changed_results_are_shown_and_kept(proj, capsys):
+    """答えの分かっている値が無い項目は、間違っていても合格する。だから前後の数字を必ず出し、履歴にも残す。"""
+    spec("- 確認: まとめ!B1 = 605 ± 0.001", "- 確認: なし（見本）")
+    h.main(["confirm", "R3", "答えを外した"])
+    assert h.main(["save", "出発点"]) == 0
+    assert "結果が変わった数字: なし" not in capsys.readouterr().out      # 設計書だけの変更では、何も言わない
+    edit(まとめ_B1="=-損益!B8*1.1", まとめ_A1="合計")
+    h.main(["confirm", "R3", "あああああ"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 0
+    assert "まとめ!B1（合計）: 605 → -605" in capsys.readouterr().out
+    assert h.main(["save", "符号を変えた"]) == 0
+    out = capsys.readouterr().out
+    assert "まとめ!B1（合計）: 605 → -605" in out and "R3 まとめ 1 個（答えの分かっている値なし" in out
+    assert "まとめ!B1（合計）: 605 → -605" in Path("history/LOG.md").read_text(encoding="utf-8")
+    assert "605 → -605" in Path("history/0003_results.txt").read_text(encoding="utf-8")
+
+
+@needs_office
+def test_results_are_compared_even_without_the_kept_file(proj, capsys):
+    assert h.main(["save", "出発点"]) == 0
+    Path("history/results.json.gz").write_bytes(b"broken")
+    edit(入力_B2=20)
+    capsys.readouterr()
+    h.main(["check"])
+    out = capsys.readouterr().out
+    assert "損益!B8: 550 → 560" in out.replace("（金額）", "") and "まとめ!B1: 605 → 616" in out
+
+
+@needs_office
+def test_same_results_after_rewriting_a_formula(proj, capsys):
+    assert h.main(["save", "出発点"]) == 0
+    edit(損益_B8="=B2+B3+B4+B5+B6")
+    capsys.readouterr()
+    h.main(["check"])
+    assert "結果が変わった数字: なし" in capsys.readouterr().out

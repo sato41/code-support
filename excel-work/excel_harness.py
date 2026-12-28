@@ -24,6 +24,7 @@ import collections
 import datetime
 import functools
 import getpass
+import gzip
 import hashlib
 import json
 import math
@@ -78,6 +79,7 @@ PARTIAL = {"INDEX", "OFFSET"}      # 書いてある範囲の一部か、よそ�
 POSITION_ONLY = {"ROW", "COLUMN", "ROWS", "COLUMNS"}      # 場所だけを使い、中身は見ない関数
 WIP = "【途中・点検前】"
 TOOLS = {Path(__file__).name, "xlsx2py.py"}      # 版に入れない道具
+RESULTS = "results.json.gz"      # 最後の合格版の計算結果
 MADE = ("py_print", "built", "built_file")      # いまのブックを、どの .py から作ったか
 
 AGENTS = """# AI への決まり（excel_harness.py が作った。直してよい）
@@ -87,7 +89,8 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
 2. {how}
 3. `python {me} impact` で、狙ったセルだけが変わったか、どこへ響くかを見る。狙っていない変更は戻す。
 4. 動きが変わったら {spec} の該当項目を今の動きに直す。新しい計算には項目を足し、「確認」に答えの分かっている値を書く。
-5. 見直した項目ごとに `python {me} confirm ID "何をどう確かめたか"`。中身を見ずに confirm しない。
+5. `python {me} check` を動かし、「結果が変わった数字」の前後が狙いどおりかを見る。見直した項目ごとに
+   `python {me} confirm ID "何をどう確かめたか（どの数字が、なぜそうなるか）"`。中身を見ずに confirm しない。
 6. `python {me} check` を通し、`python {me} save "何をなぜ変えたか"` で残す。計算は LibreOffice が自動でする。
    「LibreOffice が計算できない」「計算結果が無い」で終了コード 2 になったら、使う関数を下の古いものに変える。
    変えられないときは `save "…" --wip` で控え、本人に「{book} を Excel で開き、上書き保存して閉じてください」と頼む。
@@ -100,6 +103,8 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
 - 新しめの関数（XLOOKUP・IFS・TEXTJOIN・AGGREGATE・STDEV.S など）は、.py や openpyxl で書くとき `_xlfn.` を前に付ける（check が見つける）。
 - `--removed-ok`・「確認: なし」・「エラー可」は、本人がよいと言ったときだけ使い、理由に本人の言葉を書く（履歴に残る）。
   反復計算を有効にするときと、循環を足すときも同じ。その言葉には「反復計算」か「循環」を入れる。
+- 終わったら、save が出した「結果が変わった数字」の前後を、省かずに本人への報告に載せる。特に「答えの分かっている値なし」の項目は、
+  間違っていても点検では分からないので、本人に数字を見てもらう。
 - 終了コード 2（未検証）は合格ではない。何が未検証かを報告に書く。
 - 本人に直されたことは、{spec} の「決まり」に本人の言葉で1行足す（次の AI に渡る）。
 - マクロが要るときは VBA を vba_名前.txt に書き、{spec} の項目に「- マクロ: vba_名前.txt」と書く。実行できないので「動いた」と書かない。
@@ -747,6 +752,7 @@ class Project:
             raise Stop("このフォルダはまだ始めていない。先に init する") from None
         self.book_path = root / self.state["book"]
         self.source = root / self.state["py"] if self.state.get("py") else None
+        self.vals: dict[Cell, object] | None = None      # check が計算した結果
 
     def write_state(self) -> None:
         tmp = self.dir / "state.tmp"
@@ -865,6 +871,18 @@ class Project:
     def base_book(self) -> Book:
         return Book(self.base())
 
+    def results(self) -> dict[Cell, object] | None:
+        """最後の合格版の計算結果（保存したときに残したもの）。無ければ None。"""
+        try:
+            got = json.loads(gzip.decompress((self.dir / RESULTS).read_bytes()))
+            return {(c[0], c[1], c[2]): v for c, v in got["cells"]} if got["book"] == digest(self.base().read_bytes()) else None
+        except (OSError, ValueError, KeyError, EOFError):
+            return None
+
+    def keep_results(self, book: Book, vals: dict[Cell, object]) -> None:
+        got = {"book": digest(self.base().read_bytes()), "cells": [(c, plain_result(vals.get(c))) for c in book.formulas]}
+        (self.dir / RESULTS).write_bytes(gzip.compress(json.dumps(got, ensure_ascii=False).encode("utf-8"), 6))
+
     def save(self, message: str, kind: str, summary: list[str]) -> int:
         n = self.state["versions"][-1]["n"] + 1 if self.state["versions"] else 1
         files = {}
@@ -972,37 +990,100 @@ def find_office() -> str | None:
     return shutil.which("soffice") or shutil.which("libreoffice") or next((str(x) for x in usual if x.exists()), None)
 
 
-def values(p: Project, book: Book) -> tuple[dict[Cell, object] | None, str]:
+def values(path: Path, book: Book) -> tuple[dict[Cell, object] | None, str]:
     """計算結果。Excel が保存した値があればそれを、無ければ LibreOffice で計算する。どちらも無ければ None。"""
-    def read(path: Path):
-        wb = openpyxl.load_workbook(path, data_only=True)
+    def read(file: Path):
+        wb = openpyxl.load_workbook(file, data_only=True)
         got = {(ws.title, r, col): c.value for ws in wb.worksheets for (r, col), c in ws._cells.items() if c.value is not None}
         wb.close()
         return got
-    missing = uncalculated(p.book_path)
-    if not missing and not (book.formulas and not_yet_calculated(p.book_path)):
-        with zipfile.ZipFile(p.book_path) as z:
+    missing = uncalculated(path)
+    if not missing and not (book.formulas and not_yet_calculated(path)):
+        with zipfile.ZipFile(path) as z:
             by = b"LibreOffice" in z.read("docProps/app.xml") if "docProps/app.xml" in z.namelist() else False
-        return read(p.book_path), "ブックに保存されていた" + ("LibreOffice の" if by else "") + "計算結果"
+        return read(path), "ブックに保存されていた" + ("LibreOffice の" if by else "") + "計算結果"
     office = find_office()
     if not office:
         return None, "計算結果が無い。本人が Excel で開いて上書き保存してから、もう一度 check する"
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            source = p.book_path
+            source = path
             if missing < len(book.formulas):      # 入っている値を LibreOffice が信じて計算を飛ばすので、値を落とした写しを渡す
-                source = Path(tmp) / p.book_path.name
-                wb = openpyxl.load_workbook(p.book_path)
+                source = Path(tmp) / path.name
+                wb = openpyxl.load_workbook(path)
                 wb.save(source)
                 wb.close()
             subprocess.run([office, f"-env:UserInstallation={(Path(tmp) / 'lo').as_uri()}", "--headless", "--convert-to", "xlsx",
                             "--outdir", str(Path(tmp) / "out"), str(source)], capture_output=True, timeout=600)
-            out = Path(tmp) / "out" / (p.book_path.stem + ".xlsx")
+            out = Path(tmp) / "out" / (path.stem + ".xlsx")
             if uncalculated(out):
                 return None, "LibreOffice が計算しなかった式がある。Excel で開いて上書き保存してから、もう一度 check する"
             return read(out), "LibreOffice の計算結果"
     except (OSError, subprocess.TimeoutExpired, zipfile.BadZipFile) as e:
         return None, f"LibreOffice で計算できない（{type(e).__name__}）。Excel で開いて上書き保存してから、もう一度 check する"
+
+
+VOLATILE = re.compile(r"\b(?:TODAY|NOW|RAND|RANDBETWEEN|_xlfn\.RANDARRAY)\(", re.I)
+
+
+def plain_result(v):
+    """計算結果を、残して比べられる形にする。"""
+    v = comparable(v)
+    return str(v).removesuffix(" 00:00:00") if isinstance(v, datetime.datetime) else v
+
+
+def result_text(v) -> str:
+    if isinstance(v, (int, float)):
+        return f"{v:,}" if isinstance(v, int) else f"{v:,.10g}" if abs(v) < 1e10 else f"{v:,.2f}"
+    return short(v, 30) if v != "" else "（空）"
+
+
+def label(book: Book, c: Cell) -> str:
+    """そのセルが何の数字かの手がかり（同じ行の左、無ければ同じ列の上にある文字）。"""
+    near = [(c[0], c[1], k) for k in range(c[2] - 1, max(0, c[2] - 13), -1)] + [(c[0], k, c[2]) for k in range(c[1] - 1, max(0, c[1] - 41), -1)]
+    return next((f"（{short(book.cells[x], 24)}）" for x in near if isinstance(book.cells.get(x), str) and x not in book.formulas
+                 and not book.cells[x].startswith("{")), "")
+
+
+def result_changes(p: Project, book: Book, items: list[Item], vals: dict[Cell, object]) -> tuple[list[str], list[str]]:
+    """前の合格版と比べて結果が変わった式。(画面と LOG に出す行, 全部の行)"""
+    old = p.base_book
+    moving = any(VOLATILE.search(f) for f in book.formulas.values())
+    if not moving and old.fingerprint() == book.fingerprint():
+        return [], []
+    before = None if moving else p.results()      # 今日の日付や乱数を使うブックは、残した結果でなく、いま計算し直した結果と比べる
+    if before is None:
+        got, how = values(p.base(), old)
+        if got is None:
+            return [f"結果が変わった数字: 前の合格版と比べられない（前の版の{how}）"], []
+        before = {c: plain_result(got.get(c)) for c in old.formulas}
+    blind = unknown_to_office(book) | unknown_to_office(old)
+    moved = {}
+    for c in sorted((book.formulas.keys() | old.formulas.keys()) - blind):
+        a, b = before[c] if c in before else plain_result(old.cells.get(c)), plain_result(vals.get(c))
+        same_number = isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a - b) <= 1e-9 * max(1, abs(a), abs(b))
+        if a != b and not same_number:
+            moved[c] = (a, b)
+    if not moved:
+        return ["結果が変わった数字: なし（式や値は変わったが、計算結果は前の合格版と同じ）"], []
+
+    def line(c):
+        return f"{a1(c)}{label(book, c)}: {result_text(moved[c][0])} → {result_text(moved[c][1])}"
+
+    def order(c):      # ほかの式が使わない数字（最後に人が見るもの）と、数が大きく変わったものを先に
+        a, b = moved[c]
+        size = abs(b - a) / max(abs(a), abs(b)) if isinstance(a, (int, float)) and isinstance(b, (int, float)) else 1
+        return bool(book.dependents({c})), -size, c
+    rows, left = [f"結果が変わった数字 {len(moved)} 個（前の合格版 → 今。狙いどおりかを見る）"], set(moved)
+    for i in items:
+        mine = [c for c in moved if c in left and any(inside(c, b) for b in i.boxes)]
+        left -= set(mine)
+        if mine:
+            shown = sorted(mine if len(mine) <= 300 else [c for c in mine if c in book.formulas][:300], key=order)[:5]
+            rows.append(f"{i.id} {i.title} {len(mine)} 個" + ("（答えの分かっている値なし。間違っていても点検では分からない）" if not test_cells(i) else ""))
+            rows += [f"　{line(c)}" for c in shown] + ([f"　…ほか {len(mine) - len(shown)} 個"] if len(mine) > len(shown) else [])
+    rows += [f"どの項目にも無い {line(c)}" for c in sorted(left)[:5]]
+    return rows, [line(c) for c in moved]
 
 
 def unknown_to_office(book: Book) -> set[Cell]:
@@ -1239,7 +1320,8 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     # 計算結果
     tests = [(i, t) for i in items for t in i.tests if not t.startswith("なし")]
     if book.formulas or tests:
-        vals, how = values(p, book)
+        vals, how = values(p.book_path, book)
+        p.vals = vals
         if vals is None:
             un.append(f"計算結果と「確認」{len(tests)} 件: {how}")
         else:
@@ -1436,7 +1518,10 @@ def command(a: argparse.Namespace) -> int:
         print(f"記録した: {a.id} {item.title}")
         return 0
     if a.cmd == "check":
-        return report(*check(p, book, items, a.removed_ok))
+        code = report(*check(p, book, items, a.removed_ok))
+        if p.vals is not None:
+            print("\n".join(result_changes(p, book, items, p.vals)[0]))
+        return code
     ch, dep, must, maybe, named = impact(p, book, items)
     lines = [f"変わったセル {len(ch)}・影響を受ける式 {len(dep)}", *named, *show_changes(ch, 30 if a.cmd == "impact" else 20)]
     if a.cmd == "impact":
@@ -1471,8 +1556,16 @@ def command(a: argparse.Namespace) -> int:
     if code:
         print("保存していない。直してからやり直す（途中の控えを残すだけなら --wip）")
         return code
-    n = p.save(a.message, "合格", lines + [f"注意: {w}" for w in warn])
+    moved, every = result_changes(p, book, items, p.vals) if p.vals is not None else ([], [])
+    n = p.save(a.message, "合格", lines + moved + [f"注意: {w}" for w in warn])
+    if p.vals is not None:
+        p.keep_results(book, p.vals)
     print(f"保存した: 版 {n}（写しは {HISTORY}/{n:04d}_*）")
+    if every:
+        (p.dir / f"{n:04d}_results.txt").write_text("\n".join(every) + "\n", encoding="utf-8")
+        moved.append(f"全部は {HISTORY}/{n:04d}_results.txt。この前後の数字を、そのまま本人への報告に載せる")
+    if moved:
+        print("\n".join(moved))
     macros = sorted(x.name for x in root.glob("vba_*.txt"))
     if macros:
         places = "、".join(f"{n}（{vba_text(root / n).lstrip().splitlines()[0].lstrip(chr(39) + ' ')[:40]}）" for n in macros)

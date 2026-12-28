@@ -67,7 +67,7 @@ def test_gate_stops_the_bad_and_passes_the_good(tmp_path, monkeypatch, capsys, k
             assert h.main(["confirm", i.id, "乱数の試験で確かめた"]) == 0
 
     def same_as_office(model):
-        got = h.values(h.Project(tmp_path), h.Book(Path("book.xlsx")))[0]
+        got = h.values(Path("book.xlsx"), h.Book(Path("book.xlsx")))[0]
         for c, v in model.values().items():
             g = got.get(c, 0)
             assert g == v or (not isinstance(v, str) and abs(g - v) < 1e-6), (c, model.text(c), g, v)
@@ -81,6 +81,12 @@ def test_gate_stops_the_bad_and_passes_the_good(tmp_path, monkeypatch, capsys, k
     same_as_office(new)
     used = kind != "名前" or any(n in str(old.text(c)) for c, v in old.cells.items() if isinstance(v, tuple)
                                for n in old.names if old.names[n] != new.names[n])
+    p = h.Project(tmp_path)      # 前後の数字は、別に計算した正解と一致する
+    book, items = h.Book(Path("book.xlsx")), h.read_spec(tmp_path)[1]
+    lines = h.result_changes(p, book, items, h.values(Path("book.xlsx"), book)[0])[1]
+    was, now = old.values(), new.values()
+    forms = {c for m in (old, new) for c, v in m.cells.items() if isinstance(v, tuple)}
+    assert len(lines) == len({c for c in forms if was.get(c) != now.get(c)}), lines
     harmless = kind in ("見た目", "何もしない") or not used
     assert (h.main(["save", "見直さずに通そうとする"]) == 0) == harmless, capsys.readouterr().out
     if not harmless:
