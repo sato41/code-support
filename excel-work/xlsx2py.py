@@ -19,6 +19,7 @@ from pathlib import Path
 import openpyxl
 from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.descriptors import Alias
+from openpyxl.descriptors.nested import NestedText
 from openpyxl.descriptors.serialisable import Serialisable
 from openpyxl.formula.translate import Translator
 from openpyxl.styles.proxy import StyleProxy
@@ -29,6 +30,9 @@ from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
 from openpyxl.worksheet.dimensions import RowDimension
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 from openpyxl.xml.functions import tostring
+
+# openpyxl は、グラフの空の文字を読むと None という文字に変える。空のまま読む
+NestedText.from_tree = lambda self, node: node.text or ("" if self.expected_type is str else None)
 
 HEAD = '''"""{name} を作り直すコード（xlsx2py.py が変換した）。Python 3.9 以上と openpyxl だけで動く。
 
@@ -44,6 +48,7 @@ from openpyxl.cell.text import InlineFont
 from openpyxl.chart.chartspace import ChartSpace
 from openpyxl.chart.reader import read_chart
 from openpyxl.comments import Comment
+from openpyxl.descriptors.nested import NestedText
 from openpyxl.drawing.spreadsheet_drawing import AbsoluteAnchor, OneCellAnchor, TwoCellAnchor
 from openpyxl.formula.translate import Translator
 from openpyxl.styles import Alignment, Border, Color, Font, GradientFill, PatternFill, Protection, Side
@@ -51,6 +56,9 @@ from openpyxl.utils.cell import coordinate_from_string, column_index_from_string
 from openpyxl.utils.indexed_list import IndexedList
 from openpyxl.worksheet.formula import ArrayFormula
 from openpyxl.xml.functions import fromstring
+
+# openpyxl は、グラフの空の文字を読むと None という文字に変える。空のまま読む
+NestedText.from_tree = lambda self, node: node.text or ("" if self.expected_type is str else None)
 
 
 def put(ws, start, rows):
@@ -497,6 +505,13 @@ def diff(a, b):
                 out.append(f"{x.title}: {label}")
     if {n: d.attr_text for n, d in A.defined_names.items()} != {n: d.attr_text for n, d in B.defined_names.items()}:
         out.append("名前の定義")
+    texts = []
+    for f in (a, b):      # openpyxl を通さずに、グラフの文字と参照を比べる
+        with zipfile.ZipFile(f) as z:
+            texts.append(sorted(t for n in z.namelist() if re.fullmatch(r"xl/(?:charts/chart|drawings/drawing)\d+\.xml", n)
+                                for t in re.findall(rb"<(?:\w+:)?(?:t|f)(?: [^>]*)?>([^<]+)</", z.read(n))))
+    if texts[0] != texts[1]:
+        out.append(f"グラフの文字か参照（{len(set(texts[0]) ^ set(texts[1]))} 種類）")
     return out
 
 
