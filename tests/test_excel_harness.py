@@ -1328,6 +1328,12 @@ def test_renamed_sheet_is_not_a_loss_under_a_merge(tmp_path):
     kept.active.title = dropped.active.title = "新しい名前"
     assert lost(old, kept, tmp_path) == []
     assert lost(old, dropped, tmp_path) == ["表!B2"]
+    # 名前を変えて、上に題の行も足した
+    moved = sheet([["題"], *rows], "A2:B2", "A3:B3")
+    moved.active.title = "新しい名前"
+    assert lost(old, moved, tmp_path) == []
+    moved.active["B3"] = None
+    assert lost(old, moved, tmp_path) == ["表!B2"]
 
 
 @needs_office

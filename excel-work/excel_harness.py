@@ -1164,11 +1164,12 @@ def lost_under(old: Book, new: Book, gone: dict[Cell, Cell]) -> list[Cell]:
     """結合の下に隠れていて、消えた値。書き換えた値、行や列と一緒に移った値、結合を解いて見えるようになった値は入れない。"""
     if not old.under:
         return []
-    back = {}      # 名前を変えたシート: 今の名前 → 前の名前（中身の半分より多くが同じもの）
+    back = {}      # 名前を変えたシート: 今の名前 → 前の名前（中身の半分より多くが同じものか、入れ替わったのが1枚だけのとき）
+    one = len(set(old.sheets) - set(new.sheets)) == len(set(new.sheets) - set(old.sheets)) == 1
     for s in (x for x in old.sheets if x not in new.sheets):
         mine = [(c, v) for c, v in old.cells.items() if c[0] == s]
         same = {t: sum(new.cells.get((t, *c[1:])) == v for c, v in mine) for t in new.sheets if t not in old.sheets and t not in back}
-        if same and max(same.values()) * 2 > len(mine):
+        if same and (one or max(same.values()) * 2 > len(mine)):
             back[max(same, key=same.get)] = s
 
     def named(c: Cell) -> Cell:
