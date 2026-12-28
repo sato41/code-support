@@ -83,6 +83,7 @@ WIP = "【途中・点検前】"
 TOOLS = {Path(__file__).name, "xlsx2py.py"}      # 版に入れない道具
 BRIEF = "brief"      # brief --files が書く場所
 RESULTS = "results.json.gz"      # 最後の合格版の計算結果
+LATEST = "latest.json.gz"      # 最後に check したときの計算結果
 MADE = ("py_print", "built", "built_file")      # いまのブックを、どの .py から作ったか
 
 AGENTS = """# AI への決まり（excel_harness.py が作った。直してよい）
@@ -90,12 +91,14 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
 0. vba_*.txt があれば、直す前に本人に「.xlsm を使っていますか」と聞く。使っていれば、下の「取り込み」を先にする。
 1. `python {me} brief "頼まれたこと"` を読む。{spec} の「決まり」と設計項目に従う。大きいブックでは索引だけが出るので、関係する所を
    `brief --id R2 [--page 2]`（項目）・`brief --cell 集計!B2:D9`（セルの式と、見ている先・使っている式）・`brief --find 言葉` で読む。
-   出力の最後に「―― 終わり」の行が無ければ、途中で切れている。`--max 4000` のように小さくして読み直す。読んでいない所を推測で直さない。
+   索引に「式に直接書かれている数」「形が違う式」があれば、直す所に含めるかを必ず決める。同じ形のシートが並ぶときも、1枚だけ見て決めない。
+   出力の最後に「―― 終わり」の行が無ければ、途中で切れている。`--max 2000` のように小さくして読み直す。読んでいない所を推測で直さない。
 2. {how}
 3. `python {me} impact` で、狙ったセルだけが変わったか、どこへ響くかを見る。狙っていない変更は戻す。
 4. 動きが変わったら {spec} の該当項目を今の動きに直す。新しい計算には項目を足し、「確認」に答えの分かっている値を書く。
-5. `python {me} check` を動かし、「結果が変わった数字」の前後が狙いどおりかを見る。見直した項目ごとに
+5. `python {me} check` を動かし、「結果が変わった数字」の前後が狙いどおりかを見る。ほかのセルの今の結果は `brief --cell` で見る。見直した項目ごとに
    `python {me} confirm ID "何をどう確かめたか（どの数字が、なぜそうなるか）"`。中身を見ずに confirm しない。
+   確かめた内容が同じなら `confirm R4 R6 "…"` とまとめてよい。
 6. `python {me} check` を通し、`python {me} save "何をなぜ変えたか"` で残す。計算は LibreOffice が自動でする。
    「LibreOffice が計算できない」「計算結果が無い」で終了コード 2 になったら、使う関数を下の古いものに変える。
    変えられないときは `save "…" --wip` で控え、本人に「{book} を Excel で開き、上書き保存して閉じてください」と頼む。
@@ -884,6 +887,20 @@ class Project:
         except (OSError, ValueError, KeyError, EOFError):
             return None
 
+    def last_results(self) -> tuple[dict[Cell, object], str]:
+        """今のブックを最後に check したときの計算結果。ブックがそのあと変わっていたら、最後の合格版の結果。"""
+        try:
+            got = json.loads(gzip.decompress((self.dir / LATEST).read_bytes()))
+            if got["book"] == digest(self.book_path.read_bytes()):
+                return {(c[0], c[1], c[2]): v for c, v in got["cells"]}, "今の計算結果"
+        except (OSError, ValueError, KeyError, EOFError):
+            pass
+        return self.results() or {}, "最後の合格版の結果"
+
+    def keep_latest(self, book: Book, vals: dict[Cell, object]) -> None:
+        got = {"book": digest(self.book_path.read_bytes()), "cells": [(c, plain_result(vals.get(c))) for c in book.formulas]}
+        (self.dir / LATEST).write_bytes(gzip.compress(json.dumps(got, ensure_ascii=False).encode("utf-8"), 6))
+
     def keep_results(self, book: Book, vals: dict[Cell, object]) -> None:
         got = {"book": digest(self.base().read_bytes()), "cells": [(c, plain_result(vals.get(c))) for c in book.formulas]}
         (self.dir / RESULTS).write_bytes(gzip.compress(json.dumps(got, ensure_ascii=False).encode("utf-8"), 6))
@@ -1057,10 +1074,11 @@ def result_changes(p: Project, book: Book, items: list[Item], vals: dict[Cell, o
     if not moving and old.fingerprint() == book.fingerprint():
         return [], []
     before = None if moving else p.results()      # 今日の日付や乱数を使うブックは、残した結果でなく、いま計算し直した結果と比べる
+    since = "前の合格版" if any(v["kind"] == "合格" for v in p.state["versions"]) else "始めたときの状態（正しさは未確認）"
     if before is None:
         got, how = values(p.base(), old)
         if got is None:
-            return [f"結果が変わった数字: 前の合格版と比べられない（前の版の{how}）"], []
+            return [f"結果が変わった数字: {since}と比べられない（前の版の{how}）"], []
         before = {c: plain_result(got.get(c)) for c in old.formulas}
     blind = unknown_to_office(book) | unknown_to_office(old)
     moved = {}
@@ -1070,7 +1088,7 @@ def result_changes(p: Project, book: Book, items: list[Item], vals: dict[Cell, o
         if a != b and not same_number:
             moved[c] = (a, b)
     if not moved:
-        return ["結果が変わった数字: なし（式や値は変わったが、計算結果は前の合格版と同じ）"], []
+        return [f"結果が変わった数字: なし（式や値は変わったが、計算結果は{since}と同じ）"], []
 
     def line(c):
         return f"{a1(c)}{label(book, c)}: {result_text(moved[c][0])} → {result_text(moved[c][1])}"
@@ -1079,8 +1097,9 @@ def result_changes(p: Project, book: Book, items: list[Item], vals: dict[Cell, o
         a, b = moved[c]
         size = abs(b - a) / max(abs(a), abs(b)) if isinstance(a, (int, float)) and isinstance(b, (int, float)) else 1
         return bool(book.dependents({c})), -size, c
-    rows, left = [f"結果が変わった数字 {len(moved)} 個（前の合格版 → 今。狙いどおりかを見る）"], set(moved)
-    for i in items:
+    rows, left = [f"結果が変わった数字 {len(moved)} 個（{since} → 今。狙いどおりかを見る）"], set(moved)
+    to = links(book, items)
+    for i in sorted(items, key=lambda i: any(i.id in x for x in to.values())):      # ほかの項目が使わない項目（まとめなど、最後に見るもの）を先に
         mine = [c for c in moved if c in left and any(inside(c, b) for b in i.boxes)]
         left -= set(mine)
         if mine:
@@ -1181,6 +1200,31 @@ def run_test(text: str, vals: dict[Cell, object], book: Book) -> str | None:
     return None if ok else now
 
 
+def odd_ones(book: Book) -> list[Cell]:
+    """上下のセルは同じ形の式なのに、そこだけ形が違うか、数が直接入っているセル。"""
+    out = []
+    for (s, r, c), f in book.formulas.items():
+        up, down = book.formulas.get((s, r - 1, c)), book.formulas.get((s, r + 1, c))
+        if up and down and pattern(up, r - 1, c) == pattern(down, r + 1, c) != pattern(f, r, c):
+            out.append((s, r, c))
+    return out + [c for c, v in book.cells.items() if c not in book.formulas and isinstance(v, (int, float))
+                  and (u := book.formulas.get((c[0], c[1] - 1, c[2]))) and (d := book.formulas.get((c[0], c[1] + 1, c[2])))
+                  and pattern(u, c[1] - 1, c[2]) == pattern(d, c[1] + 1, c[2])]
+
+
+def written_numbers(book: Book) -> dict[float, list[Cell]]:
+    """式に直接書いてある数 → その式。0・1・2・10・100 のような、どこにでも出る数は除く。"""
+    out = collections.defaultdict(list)
+    for c, f in book.formulas.items():
+        try:
+            for kind, sub_, v in tokens(f):
+                if (kind, sub_) == ("OPERAND", "NUMBER") and float(v) not in (0, 1, 2, 10, 100):
+                    out[float(v)].append(c)
+        except Exception:
+            pass
+    return out
+
+
 def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = None) -> tuple[list[str], list[str], list[str]]:
     """(NG, 未検証, 注意)"""
     ng, un, warn = [], [], []
@@ -1269,14 +1313,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         warn.append(f"循環参照がある（反復計算が有効）。値が落ち着くかを Excel で確かめる: {some(loops)}")
     if not loops and any("OFFSET(" in f or "INDEX(" in f for f in book.formulas.values()) and (maybe := book.loops(sure=False)):
         warn.append(f"OFFSET・INDEX が自分を含む範囲を指している（循環でないかを Excel で確かめる）: {some(maybe)}")
-    odd_one = []
-    for (s, r, c), f in book.formulas.items():
-        up, down = book.formulas.get((s, r - 1, c)), book.formulas.get((s, r + 1, c))
-        if up and down and pattern(up, r - 1, c) == pattern(down, r + 1, c) != pattern(f, r, c):
-            odd_one.append((s, r, c))
-    odd_one += [c for c, v in book.cells.items() if c not in book.formulas and isinstance(v, (int, float))
-                and (u := book.formulas.get((c[0], c[1] - 1, c[2]))) and (d := book.formulas.get((c[0], c[1] + 1, c[2])))
-                and pattern(u, c[1] - 1, c[2]) == pattern(d, c[1] + 1, c[2])]
+    odd_one = odd_ones(book)
     if odd_one:
         warn.append(f"上下と違う式か、式の列に直接入れた数値: {some(odd_one)}")
     # 前の合格版と比べて失われたもの
@@ -1375,7 +1412,7 @@ def report(ng: list[str], un: list[str], warn: list[str]) -> int:
 
 
 # ---- AI に渡す材料 -------------------------------------------------------------
-PAGE = 8000      # 1回に出す文字数の上限。AI の画面や道具が途中で切らない長さ
+PAGE = 4000      # 1回に出す文字数の上限。AI の画面や道具が途中で切らないよう、短めにする（--max で変えられる）
 SAMPLE = 12      # 値だけの行がこれより長く続いたら、初めと終わりだけを出す
 
 
@@ -1534,7 +1571,8 @@ def book_line(p: Project, book: Book) -> str:
 def item_head(book: Book, items: list[Item], item: Item, to: dict[str, set[str]]) -> list[str]:
     dep = book.dependents(set(book.pick(item.boxes)))
     near = [i for i in items if i is not item and any(inside(c, b) for c in dep for b in i.boxes)]
-    return [*item.text.strip().splitlines(), "もとにしている項目: " + ("、".join(f"{x.id} {x.title}" for x in items if x.id in to[item.id]) or "なし"),
+    text = re.sub(r"<!--.*?-->", "", item.text, flags=re.S).strip()
+    return [*text.splitlines(), "もとにしている項目: " + ("、".join(f"{x.id} {x.title}" for x in items if x.id in to[item.id]) or "なし"),
             "ここを変えると結果が変わりうる項目: " + ("、".join(f"{i.id} {i.title}" for i in near) or "なし")]
 
 
@@ -1550,7 +1588,7 @@ def cell_brief(p: Project, book: Book, items: list[Item], refs: list[str], page:
     for r, b in zip(refs, boxes):
         if not b or not b[0] or b[0] not in book.sheets:
             raise Stop(f"「{r}」を読めない（例: --cell 集計!B2:D9 \"'シート 1'!A1\"）")
-    known, (users, _) = p.results() or {}, book.graph()
+    (known, when), (users, _) = p.last_results(), book.graph()
     rows, last = [], None
     for c in sorted(book.pick(boxes), key=lambda c: (book.sheets.index(c[0]), c[1], c[2])):
         if c not in book.formulas:
@@ -1561,7 +1599,7 @@ def cell_brief(p: Project, book: Book, items: list[Item], refs: list[str], page:
             last = c
             continue
         last = None
-        rows.append(f"{a1(c)}{label(book, c)}: {book.cells[c]}" + (f"  ＝ {result_text(known[c])}（最後の合格版）" if c in known else ""))
+        rows.append(f"{a1(c)}{label(book, c)}: {book.cells[c]}" + (f"  ＝ {result_text(known[c])}（{when}）" if c in known else ""))
         near, odd = book.refs(c)
         if near or odd:
             rows.append("  見ている先: " + "、".join([box_text(b) for b in dict.fromkeys(near)][:12] + odd[:3]))
@@ -1579,21 +1617,35 @@ def find_brief(book: Book, items: list[Item], words: list[str], page: int, limit
     rows = []
     for w, cs in search(book, items, words, formulas=True).items():
         named = [f"名前 {k[1]}: {v}" for k, v in book.names.items() if w.lower() in (k[1] + v).lower()]
-        rows += [f"「{w}」 {len(cs) + len(named)} か所", *(f"  {x}" for x in named), *(f"  {owner(items, c)} {a1(c)}: {short(book.cells[c], 160)}" for c in cs)]
+        same = groups(cs, lambda c: (pattern(book.formulas[c], c[1], c[2]) if c in book.formulas else book.cells[c], owner(items, c)))
+        rows += [f"「{w}」 {len(cs) + len(named)} か所", *(f"  {x}" for x in named),
+                 *(f"  {owner(items, m[0])} {box_text(b)}: {short(book.cells[m[0]], 160)}" + (f"（同じ形 {len(m)}セル）" if len(m) > 1 else "") for b, m in same)]
     got = pages(rows, limit)
     if not 1 <= page <= len(got):
         raise Stop(f"{len(got)} ページまで")
     return "\n".join(got[page - 1]) + end(page, len(got), f"同じ命令に --page {page + 1}")
 
 
-def index(p: Project, book: Book, rules: str, items: list[Item], ask: str, limit: int, count: dict[str, int]) -> list[list[str]]:
+def headings(book: Book, cells: list[Cell]) -> str:
+    """文字が最も多く並ぶ行（表の見出しらしい行）。「内容」が書かれていない項目の手がかりにする。"""
+    rows = collections.defaultdict(list)
+    for c in cells:
+        if isinstance(book.cells[c], str) and c not in book.formulas:
+            rows[(c[0], c[1])].append(c)
+    best = max(rows.items(), key=lambda x: (len(x[1]), -x[0][1]), default=(None, []))[1]
+    return short("・".join(short(book.cells[c], 14) for c in sorted(best)), 80) if len(best) > 1 else ""
+
+
+def index(p: Project, book: Book, rules: str, items: list[Item], ask: str, limit: int, count: dict[str, int], files: bool = False) -> list[list[str]]:
     """大きいブックの地図。中身は載せず、どこを読めばよいかだけを出す。"""
     to = links(book, items)
     rows = [f"# 頼みたいこと\n{ask}\n", f"# このブックの決まり\n{rules or '（まだ無い）'}\n", "# ブック", book_line(p, book), "",
-            f"このブックは一度に読み切れないので、索引だけを出す。先に {p.state['guide']} を読み、下から関係する所だけを読む。",
-            f"読み方（どれも前に python {Path(__file__).name} を付ける）:",
-            "- 項目の中身: brief --id R1 [--page 2]   - セル: brief --cell 'シート 1'!B2:D9   - 言葉: brief --find 言葉",
-            "- 読んでいない所を推測で直さない。直す式と、その「見ている先」「使っている式」は、必ず --cell で見る。", ""]
+            "このブックは一度に読み切れないので、これは索引。中身は載っていない。",
+            *(["- 決まりは 01_rules.md。項目の中身は、同じフォルダの R1_1.md（項目_ページ）。関係する項目のファイルだけを読む。",
+               "- 直す式と、その式が見ている先、その結果を使っている項目（下の「先」）は、必ずファイルを開いて見る。読んでいない所を推測で直さない。"] if files else
+              [f"- 決まりは {p.state['guide']}（先に読む）。下から関係する所だけを、次の命令で読む（どれも前に python {Path(__file__).name} を付ける）。",
+               "  項目の中身: brief --id R1 [--page 2]   セル: brief --cell 'シート 1'!B2:D9   言葉や数: brief --find 言葉 0.05",
+               "- 直す式と、その「見ている先」「使っている式」は、必ず --cell で見る。読んでいない所を推測で直さない。"]), ""]
     words = [w for w in dict.fromkeys(re.findall(r"[一-龥々]{2,}|[ァ-ヶー]{2,}|[A-Za-z][A-Za-z0-9_]+", ask))][:12]
     labels = {v for c, v in book.cells.items() if isinstance(v, str) and c not in book.formulas and 2 <= len(v) <= 30 and v in ask}
     words = sorted({*words, *labels}, key=lambda w: (-len(w), w))
@@ -1603,8 +1655,40 @@ def index(p: Project, book: Book, rules: str, items: list[Item], ask: str, limit
         rows.append("# 頼みごとの言葉がある場所（手がかり。これで全部とは限らない）")
         if titles:
             rows.append("- 項目名: " + "、".join(f"{i.id} {i.title}" for i in titles))
+        users, _ = book.graph()
+
+        def used(c):      # 見出しの右隣が数なら、それを使っている式の数（古い設定と、生きている設定を見分ける）
+            n = (c[0], c[1], c[2] + 1)
+            if not isinstance(book.cells.get(n), (int, float)):
+                return ""
+            k = len({u for b, us in users.items() if inside(n, b) for u in us})
+            return f"、隣の {a1(n).rpartition('!')[2]} を使う式 {k} 個" if k else f"、隣の {a1(n).rpartition('!')[2]} はどの式も使っていない"
         for w, cs in hits[:12]:
-            rows.append(f"- 「{w}」 {len(cs)} か所: " + "、".join(f"{a1(c)}（{owner(items, c)}）" for c in cs[:5]) + (" ほか" if len(cs) > 5 else ""))
+            by = collections.Counter(owner(items, c) for c in cs)
+            rows.append(f"- 「{w}」 {len(cs)} か所: " + "、".join(f"{a1(c)}（{owner(items, c)}{used(c)}）" for c in cs[:5])
+                        + (f" ほか。項目ごとの数: {'、'.join(f'{k} {n}' for k, n in by.items())}" if len(cs) > 5 else ""))
+        rows.append("")
+    # 頼みごとに出てくる数と、言葉の右隣の数が、式に直接書かれていないか（設定だけを直すと、そこが残る）
+    near = {float(x) / (100 if y else 1) for x, y in re.findall(r"(\d+(?:\.\d+)?)\s*([%％]?)", ask)}
+    for w, cs in hits:
+        near |= {float(v) for c in cs[:50] if isinstance(v := book.cells.get((c[0], c[1], c[2] + 1)), (int, float)) and not isinstance(v, bool)}
+    near |= {round(k, 12) for x in near if 0 < x < 1 for k in (1 - x, 1 + x)}      # 率は「0.9 を掛ける」の形でも書かれる
+    direct = [(n, cs) for n, cs in sorted(written_numbers(book).items()) if n in near]
+
+    def spans(cs, limit):
+        bs = groups(cs)
+        return "、".join(f"{box_text(b)}（{owner(items, m[0])}）{short(str(book.cells[m[0]]), 70)}" for b, m in bs[:limit]) + (f" ほか {len(bs) - limit} か所" if len(bs) > limit else "")
+    if direct:
+        rows.append("# 頼みごとに関わる数が、式に直接書かれている場所（設定のセルを直しても、ここは変わらない。載せるのは、頼みごとの数と設定の値に合うものだけ。関係ない同じ数のこともある）")
+        rows += [f"- {n:g}: {spans(cs, 6)}" for n, cs in direct[:8]]
+        rows.append("")
+    odd = odd_ones(book)
+    if odd:
+        rows.append("# 上下と形が違う式か、式の列に直接入れた数（わざとか、直し忘れかを見る）")
+        for i in items:
+            mine = sorted(c for c in odd if any(inside(c, b) for b in i.boxes))
+            if mine:
+                rows.append(f"- {i.id} {i.title} {len(mine)} か所: {spans(mine, 3)}")
         rows.append("")
     rows.append("# 設計項目の索引（もと＝式が直接見ている項目、先＝この項目を直接見ている項目）")
     for i in items:
@@ -1613,7 +1697,7 @@ def index(p: Project, book: Book, rules: str, items: list[Item], ask: str, limit
         first = next((x.strip() for x in i.text.splitlines() if re.match(r"-\s*内容", x) and "（このシートが何を計算し" not in x), "")
         rows.append(f"- {i.id} {i.title}｜{'、'.join(map(box_text, i.boxes))}｜式 {n}・値 {len(own) - n}｜{count[i.id]} ページ"
                     f"｜もと: {' '.join(x.id for x in items if x.id in to[i.id]) or 'なし'}｜先: {' '.join(x.id for x in items if i.id in to[x.id]) or 'なし'}"
-                    + (f"\n  {short(first, 120)}" if first else ""))
+                    + (f"\n  {short(first, 120)}" if first else f"\n  見出し: {heads}" if (heads := headings(book, own)) else ""))
     if book.names:
         rows += ["", f"# 名前 {len(book.names)} 個"] + [f"- {k[1]}: {short(v, 80)}" for k, v in book.names.items()]
     return pages(rows, limit)
@@ -1651,10 +1735,9 @@ def write_files(p: Project, book: Book, rules: str, items: list[Item], ask: str,
             f.unlink()
     to = links(book, items)
     each = {i.id: item_pages(p, book, i, limit, item_head(book, items, i, to)) for i in items}
-    got = index(p, book, rules, items, ask, limit, {k: len(v) for k, v in each.items()})
+    got = index(p, book, rules, items, ask, limit, {k: len(v) for k, v in each.items()}, files=True)
     for n, rows in enumerate(got, 1):
-        note = f"\n項目の中身は、同じフォルダの「R1_1.md」（項目_ページ）にある。\n" if n == 1 else ""
-        (out / f"00_index{f'_{n}' if n > 1 else ''}.md").write_text("\n".join(rows) + note + end(n, len(got), f"00_index_{n + 1}.md"), encoding="utf-8")
+        (out / f"00_index{f'_{n}' if n > 1 else ''}.md").write_text("\n".join(rows) + end(n, len(got), f"00_index_{n + 1}.md"), encoding="utf-8")
     guide = p.root / p.state["guide"]
     (out / "01_rules.md").write_text(guide.read_text(encoding="utf-8") if guide.exists() else "", encoding="utf-8")
     chosen = [i for i in items if not ids or i.id in ids]
@@ -1757,21 +1840,26 @@ def command(a: argparse.Namespace) -> int:
             print(brief(p, book, rules, items, a.ask, a.id or [], a.max, a.page))
         return 0
     if a.cmd == "confirm":
-        item = next((i for i in items if i.id == a.id), None)
-        if not item:
-            raise Stop(f"{SPEC} に {a.id} が無い")
-        if len(a.note.strip()) < 5:
+        *ids, note = a.words
+        if not ids or re.fullmatch(r"R\d[\w-]*", note):
+            raise Stop('confirm R2 [R3 …] "何をどう確かめたか" の形で書く')
+        if missing := [x for x in ids if x not in {i.id for i in items}]:
+            raise Stop(f"{SPEC} に {'、'.join(missing)} が無い")
+        if len(note.strip()) < 5:
             raise Stop("何をどう確かめたかを書く")
-        p.state["confirmed"].setdefault(a.id, []).append(
-            confirmation(item, items, book, a.note, datetime.datetime.now().strftime("%Y-%m-%d %H:%M")))
+        done = [i for i in items if i.id in ids]
+        for item in done:
+            p.state["confirmed"].setdefault(item.id, []).append(
+                confirmation(item, items, book, note, datetime.datetime.now().strftime("%Y-%m-%d %H:%M")))
         with open(p.dir / "LOG.md", "a", encoding="utf-8") as f:
-            f.write(f"- 確認 {a.id} {item.title}: {a.note}\n")
+            f.write("".join(f"- 確認 {i.id} {i.title}: {note}\n" for i in done))
         p.write_state()
-        print(f"記録した: {a.id} {item.title}")
+        print("記録した: " + "、".join(f"{i.id} {i.title}" for i in done))
         return 0
     if a.cmd == "check":
         code = report(*check(p, book, items, a.removed_ok))
         if p.vals is not None:
+            p.keep_latest(book, p.vals)
             print("\n".join(result_changes(p, book, items, p.vals)[0]))
         return code
     ch, dep, must, maybe, named = impact(p, book, items)
@@ -1812,7 +1900,7 @@ def command(a: argparse.Namespace) -> int:
     n = p.save(a.message, "合格", lines + moved + [f"注意: {w}" for w in warn])
     if p.vals is not None:
         p.keep_results(book, p.vals)
-    print(f"保存した: 版 {n}（写しは {HISTORY}/{n:04d}_*）")
+    saved = f"保存した: 版 {n}（写しは {HISTORY}/{n:04d}_*）"
     if every:
         (p.dir / f"{n:04d}_results.txt").write_text("\n".join(every) + "\n", encoding="utf-8")
         moved.append(f"全部は {HISTORY}/{n:04d}_results.txt。この前後の数字を、そのまま本人への報告に載せる")
@@ -1826,6 +1914,7 @@ def command(a: argparse.Namespace) -> int:
               f"前の .xlsm には上書きしない\n  2. Alt+F11 を開き、次をそれぞれの場所に貼る: {places}\n"
               f"  3. ボタンがあれば、マクロを登録し直す\n  4. 動かして {SPEC} に書いた動きになるかを見る。違ったら、その言葉のまま AI に伝える\n"
               f"  5. 前の .xlsm は、入れた値が新しいほうに入っていると確かめるまで消さない")
+    print(saved)
     return 0
 
 
@@ -1845,16 +1934,21 @@ def main(argv: list[str] | None = None) -> int:
     add("brief", (["ask"], {"nargs": "?", "default": "（書いていない）"}), (["--id"], {"nargs": "+"}), (["--page"], {"type": int, "default": 1}), (["--cell"], {"nargs": "+"}),
         (["--find"], {"nargs": "+"}), (["--files"], {"action": "store_true"}), (["--max"], {"type": int, "default": PAGE}))
     add("impact")
-    add("confirm", (["id"], {}), (["note"], {}))
+    add("confirm", (["words"], {"nargs": "+"}))
     add("check", (["--removed-ok"], {"metavar": "理由"}))
     add("save", (["message"], {}), (["--wip"], {"action": "store_true"}), (["--removed-ok"], {"metavar": "理由"}))
     add("log")
     add("diff", (["old"], {"nargs": "?", "type": int}), (["new"], {"nargs": "?", "type": int}), (["--all"], {"action": "store_true"}))
     add("restore", (["version"], {"type": int}))
     try:
-        return command(ap.parse_args(argv))
+        code = command(ap.parse_args(argv))
+        sys.stdout.flush()
+        return code
     except Stop as e:
         print(f"止めた: {e}", file=sys.stderr)
+        return 1
+    except BrokenPipeError:      # 出力を head などで途中までしか読まなかった。記録は書き終えている
+        sys.stdout = open(os.devnull, "w")
         return 1
     except PermissionError as e:
         print(f"止めた: {e.filename} に書けない。Excel で開いていたら閉じてからやり直す", file=sys.stderr)

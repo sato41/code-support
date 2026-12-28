@@ -213,7 +213,7 @@ def test_brief_of_a_big_book_is_an_index_and_pages_lose_nothing(proj, capsys):
     capsys.readouterr()
     h.main(["brief", "手数料を足す", "--max", "3000"])
     out = capsys.readouterr().out
-    assert len(out) <= 3000 and "R2 集計" in out and "「手数料」 1 か所: 集計!E5（R2）" in out and "AGENTS.md を読み" in out
+    assert len(out) <= 3000 and "R2 集計" in out and "「手数料」 1 か所: 集計!E5（R2）" in out and "決まりは AGENTS.md（先に読む）" in out
     total = int(re.search(r"R2 集計｜.*｜(\d+) ページ", out)[1])
     got = ""
     for n in range(1, total + 1):
@@ -1096,3 +1096,58 @@ def test_same_results_after_rewriting_a_formula(proj, capsys):
     capsys.readouterr()
     h.main(["check"])
     assert "結果が変わった数字: なし" in capsys.readouterr().out
+
+
+def test_index_points_at_numbers_written_in_formulas_and_live_settings(proj, capsys):
+    """設定のセルだけを直すと残る直書きと、使われていない古い設定を、索引だけで見分けられる。"""
+    big()
+    wb = openpyxl.load_workbook("book.xlsx")
+    for name in ("設定", "旧設定"):
+        ws = wb.create_sheet(name)
+        ws["A1"], ws["B1"] = "上乗せの率", 0.05
+    for r in range(10, 60):
+        wb["集計"].cell(r, 6, f"=C{r}*設定!$B$1")
+    wb["集計"]["F33"] = "=C33*0.05"
+    wb.save("book.xlsx")
+    Path("spec.md").write_text(Path("spec.md").read_text(encoding="utf-8") + "\n## R4 設定\n- 範囲: 設定!*\n\n## R5 旧設定\n- 範囲: 旧設定!*\n", encoding="utf-8")
+    capsys.readouterr()
+    h.main(["brief", "上乗せの率を5%から8%に変える"])
+    out = capsys.readouterr().out
+    assert "- 0.05: 集計!F33（R2）=C33*0.05" in out and "R2 集計 1 か所: 集計!F33（R2）=C33*0.05" in out
+    assert "設定!A1（R4、隣の B1 を使う式 49 個）" in out and "旧設定!A1（R5、隣の B1 はどの式も使っていない）" in out
+    h.main(["brief", "上乗せの率を0.05から0.08に変える", "--files"])
+    text = Path("brief/00_index.md").read_text(encoding="utf-8")
+    assert "01_rules.md" in text and "brief --id" not in text and "集計!F33" in text
+
+
+def test_confirm_several_items_at_once(proj, capsys):
+    assert h.main(["confirm", "R2", "R3", "手計算と合う"]) == 0
+    assert "記録した: R2 集計、R3 まとめ" in capsys.readouterr().out
+    assert h.main(["confirm", "R2", "R3"]) == 1 and h.main(["confirm", "R2", "R9", "手計算と合う"]) == 1 and h.main(["confirm", "R2"]) == 1
+
+
+@needs_office
+def test_save_ends_with_the_version_and_names_the_base(proj, capsys):
+    edit(入力_B2=20)
+    spec("= 550", "= 560")
+    spec("= 605", "= 616")
+    h.main(["confirm", "R1", "R2", "R3", "20+40+90+160+250=560"])
+    capsys.readouterr()
+    assert h.main(["save", "値の更新"]) == 0
+    out = capsys.readouterr().out
+    assert out.rstrip().splitlines()[-1].startswith("保存した: 版 2") and "始めたときの状態（正しさは未確認） → 今" in out
+    assert out.index("R3 まとめ") < out.index("R2 集計")      # 最後に見る項目が先
+
+
+@needs_office
+def test_cell_shows_results_after_check_and_find_groups_same_formulas(proj, capsys):
+    edit(入力_B2=20)
+    h.main(["check"])
+    capsys.readouterr()
+    h.main(["brief", "--cell", "集計!B8"])
+    assert "＝ 560（今の計算結果）" in capsys.readouterr().out
+    h.main(["brief", "--find", "入力!C"])
+    assert "R2 集計!B2:B6: =入力!B2*入力!C2（同じ形 5セル）" in capsys.readouterr().out
+    edit(入力_B2=30)
+    h.main(["brief", "--cell", "集計!B8"])
+    assert "今の計算結果" not in capsys.readouterr().out
