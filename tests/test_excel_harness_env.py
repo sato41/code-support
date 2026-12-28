@@ -100,7 +100,6 @@ class Work:
 
     def __init__(self, tmp: Path):
         self.tmp, self.dir = tmp, tmp / "work"
-        self.history = self.dir / "history"
         self.log = tmp / "writes.log"
         for d in ("work", "hook", "emptybin", "home"):
             (tmp / d).mkdir()
@@ -127,13 +126,17 @@ class Work:
             assert r.returncode == code, f"{args} → {r.returncode}\n{r.all}"
         return r
 
+    def history(self) -> dict:
+        """履歴のファイル。名前（history_ を除いたもの）→ 場所。"""
+        return {p.name[len("history_"):]: p for p in self.dir.glob("history_*")}
+
     def assert_contained(self):
         writes = self.log.read_text(encoding="utf-8").splitlines()
         assert "loaded" in writes, "書き込みの監視が読み込まれていない"
         assert [w for w in writes if w != "loaded"] == []
         assert self.outside() == self.before
-        assert [p.relative_to(self.dir).as_posix() for p in self.dir.rglob("*") if p.is_dir()] in ([], ["history"])
-        assert list(self.dir.rglob("tmp_*")) == []
+        assert [p.relative_to(self.dir).as_posix() for p in self.dir.rglob("*") if p.is_dir()] == []
+        assert list(self.dir.rglob("*tmp_*")) == []
 
     @property
     def book(self):
@@ -194,25 +197,25 @@ def test_all_commands_stay_inside_work_folder(work, use_py):
         fill(work.book, RESULTS)
         work.run("init", "book.xlsx", code=0)
     first = {"0001_book.xlsx", "0001_spec.md", "state.json", "LOG.md"} | ({"0001_make.py"} if use_py else set())
-    assert {p.name for p in work.history.iterdir()} == first
+    assert set(work.history()) == first
     work.run("brief", "基準値を見直す", code=0)
     work.run("impact", code=0)
     work.expect_values()
     work.run("check", code=0)
     work.run("save", "確認の値を足した", code=0)
-    assert (work.history / "0002_book.xlsx").read_bytes() == work.book.read_bytes()
+    assert (work.dir / "history_0002_book.xlsx").read_bytes() == work.book.read_bytes()
     spec = work.dir / "spec.md"
     spec.write_text(spec.read_text(encoding="utf-8") + "\n控えのメモ\n", encoding="utf-8")
     work.run("save", "途中の控え", "--wip", code=0)
-    assert (work.history / "0003_spec.md").read_bytes() == spec.read_bytes()
+    assert (work.dir / "history_0003_spec.md").read_bytes() == spec.read_bytes()
     work.run("diff", "1", "3", code=0)
     assert "途中の控え" in work.run("log", code=0).stdout
     spec.write_text("未保存の書きかけ\n", encoding="utf-8")
     work.run("restore", "1", code=0)
-    assert spec.read_bytes() == (work.history / "0001_spec.md").read_bytes()
-    kept = [p for p in work.history.iterdir() if re.fullmatch(r"replaced_\d.*_spec\.md", p.name)]
+    assert spec.read_bytes() == (work.dir / "history_0001_spec.md").read_bytes()
+    kept = [p for n, p in work.history().items() if re.fullmatch(r"replaced_\d.*_spec\.md", n)]
     assert [p.read_text(encoding="utf-8") for p in kept] == ["未保存の書きかけ\n"]
-    assert all(p.is_file() for p in work.history.iterdir())
+    assert all(p.is_file() for p in work.dir.iterdir())
     work.assert_contained()
 
 
@@ -334,7 +337,7 @@ def test_xlsm_init_is_refused(work):
     build(work.dir / "book.xlsm")
     r = work.run("init", "book.xlsm", code=1)
     assert "マクロ" in r.all
-    assert not work.history.exists()
+    assert not work.history()
     work.assert_contained()
 
 
@@ -349,9 +352,9 @@ def test_macro_inside_book_is_ng(work):
 def test_vba_source_is_versioned_and_restored(work):
     with_macro(work)
     original = (work.dir / "vba_x.txt").read_bytes()
-    assert (work.history / "0001_vba_x.txt").read_bytes() == original
+    assert (work.dir / "history_0001_vba_x.txt").read_bytes() == original
     work.run("save", "マクロを項目に書いた", code=0)
-    assert (work.history / "0002_vba_x.txt").read_bytes() == original
+    assert (work.dir / "history_0002_vba_x.txt").read_bytes() == original
     vba(work, body="Sub B()\nEnd Sub\n")
     work.run("restore", "2", code=0)
     assert (work.dir / "vba_x.txt").read_bytes() == original

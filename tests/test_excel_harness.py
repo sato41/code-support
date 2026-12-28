@@ -95,8 +95,8 @@ def test_uncalculated_book_is_not_a_pass(proj, monkeypatch, capsys):
 def test_check_passes_and_save_keeps_a_copy(proj, capsys):
     assert h.main(["check"]) == 0
     assert h.main(["save", "確認の値を足した"]) == 0
-    assert (proj / "history/0002_book.xlsx").read_bytes() == (proj / "book.xlsx").read_bytes()
-    assert "確認の値を足した" in (proj / "history/LOG.md").read_text(encoding="utf-8")
+    assert (proj / "history_0002_book.xlsx").read_bytes() == (proj / "book.xlsx").read_bytes()
+    assert "確認の値を足した" in (proj / "history_LOG.md").read_text(encoding="utf-8")
 
 
 @needs_office
@@ -109,7 +109,7 @@ def test_change_is_traced_to_other_sheets_and_blocks_save_until_confirmed(proj, 
     assert set(re.findall(r"R\d+", out.split("結果が変わりうる設計項目")[1])) == {"R2", "R3"}
     assert h.main(["save", "基準値を変えた"]) == 1      # 見直していない・確認の値も合わない
     out = capsys.readouterr().out
-    assert "今の値は 560" in out and not (proj / "history/0002_book.xlsx").exists()
+    assert "今の値は 560" in out and not (proj / "history_0002_book.xlsx").exists()
     spec("= 550", "= 560")
     spec("= 605", "= 616")
     for i in ("R1", "R2", "R3"):
@@ -170,11 +170,11 @@ def test_lost_chart_is_found_even_after_a_wip_copy(proj, capsys):
 
 
 def test_restore_keeps_a_copy_of_unsaved_work(proj, capsys):
-    before = Path("history/0001_book.xlsx").read_bytes()
+    before = Path("history_0001_book.xlsx").read_bytes()
     edit(入力_B2=77)
     assert h.main(["restore", "1"]) == 0
     assert Path("book.xlsx").read_bytes() == before
-    kept = list(Path("history").glob("replaced_*_book.xlsx"))
+    kept = list(Path(".").glob("history_replaced_*_book.xlsx"))
     assert len(kept) == 1 and openpyxl.load_workbook(kept[0])["入力"]["B2"].value == 77
 
 
@@ -188,7 +188,7 @@ def test_broken_book_can_be_kept_and_restored(proj, capsys):
 
 
 def test_tampered_history_is_refused(proj, capsys):
-    make("history/0001_book.xlsx", "*3")
+    make("history_0001_book.xlsx", "*3")
     assert h.main(["impact"]) == 1
     assert "保存したときと違う" in capsys.readouterr().err
 
@@ -264,12 +264,49 @@ def test_very_long_formula_is_not_shortened(proj, capsys):
 
 
 def test_brief_files_replace_only_their_own_old_files(proj, capsys):
-    Path("brief").mkdir()
-    Path("brief/メモ.md").write_text("自分のメモ", encoding="utf-8")
-    Path("brief/R9_1.md").write_text("古い", encoding="utf-8")
+    Path("brief_メモ.md").write_text("自分のメモ", encoding="utf-8")
+    Path("brief_R9_1.md").write_text("古い", encoding="utf-8")
     assert h.main(["brief", "手数料を足す", "--files"]) == 0
-    assert {x.name for x in Path("brief").iterdir()} == {"メモ.md", "00_index.md", "01_rules.md", "R1_1.md", "R2_1.md", "R3_1.md"}
-    assert h.main(["save", "x", "--wip"]) == 0 and not list(Path("history").glob("*R1_1*"))
+    assert {x.name for x in Path(".").glob("brief_*")} == {"brief_メモ.md", "brief_00_index.md", "brief_01_rules.md", "brief_R1_1.md", "brief_R2_1.md", "brief_R3_1.md"}
+    assert h.main(["save", "x", "--wip"]) == 0 and not list(Path(".").glob("history_*R1_1*"))
+
+
+def test_everything_is_beside_the_book_and_no_folder_is_made(proj, monkeypatch):
+    """フォルダを作れない環境でも動く。"""
+    def refuse(*a, **k):
+        raise PermissionError("フォルダは作れない")
+    monkeypatch.setattr(h.os, "mkdir", refuse)
+    edit(入力_B2=20)
+    assert h.main(["save", "控え", "--wip"]) == 0 and h.main(["restore", "1"]) == 0 and h.main(["brief", "x", "--files"]) == 0
+    assert not [x for x in Path(".").iterdir() if x.is_dir()]
+    assert {"history_state.json", "history_LOG.md", "history_0001_book.xlsx", "history_0002_book.xlsx"} <= {x.name for x in Path(".").iterdir()}
+
+
+@needs_office
+def test_history_folder_of_the_former_version_is_used_as_it_is(proj, capsys):
+    assert h.main(["save", "前の版で作った"]) == 0
+    Path("history").mkdir()
+    for x in list(Path(".").glob("history_*")):
+        x.rename(Path("history") / x.name[len("history_"):])
+    edit(入力_B2=20)
+    capsys.readouterr()
+    assert h.main(["save", "続き", "--wip"]) == 0 and h.main(["restore", "2"]) == 0
+    assert Path("history/0003_book.xlsx").exists() and not list(Path(".").glob("history_*"))
+    assert h.main(["init", "book.xlsx"]) == 1
+
+
+def test_start_never_overwrites_leftover_history(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    make()
+    Path("history_0001_book.xlsx").write_bytes(b"old")
+    assert h.main(["init", "book.xlsx"]) == 1
+    assert Path("history_0001_book.xlsx").read_bytes() == b"old" and "別の場所へ移して" in capsys.readouterr().err
+
+
+def test_history_copy_of_a_py_is_not_a_part_of_the_source(pyproj):
+    Path("make.py").write_text(SMALL_PY.replace("= 10", "= 11"), encoding="utf-8")
+    h.main(["save", "途中", "--wip"])
+    assert h.Project(Path.cwd()).tracked() == ["book.xlsx", "spec.md", "make.py"]
 
 
 PY = "import sys; sys.path.insert(0, {d!r})\nimport test_excel_harness as t\nt.make(sys.argv[1], {f!r})\n"
@@ -307,7 +344,7 @@ def test_py_source_look_edited_by_hand_is_kept_and_look_in_py_is_applied(tmp_pat
     h.main(["impact"])
     assert "前のブックの控え" in capsys.readouterr().err
     assert openpyxl.load_workbook("book.xlsx")["集計"].column_dimensions["B"].width == 33      # 見た目だけの変更も反映される
-    kept = next(Path("history").glob("replaced_*_book.xlsx"))
+    kept = next(Path(".").glob("history_replaced_*_book.xlsx"))
     assert openpyxl.load_workbook(kept)["集計"].column_dimensions["A"].width == 44
 
 
@@ -453,9 +490,9 @@ def test_input_label_does_not_hide_formula_changes_and_stray_cells_are_noted(pro
 
 
 def test_interrupted_save_does_not_block_the_next_one(proj, capsys):
-    Path("history/0002_book.xlsx").write_bytes(b"half")      # 途中で落ちた写し
+    Path("history_0002_book.xlsx").write_bytes(b"half")      # 途中で落ちた写し
     assert h.main(["save", "控え", "--wip"]) == 0
-    assert Path("history/0002_book.xlsx").read_bytes() == Path("book.xlsx").read_bytes()
+    assert Path("history_0002_book.xlsx").read_bytes() == Path("book.xlsx").read_bytes()
 
 
 def test_validation_kept_by_excel_in_the_extension_is_read(proj, capsys):
@@ -490,7 +527,7 @@ def test_lost_parts_need_a_reason_and_leave_a_trace(proj, capsys):
     wb.save("book.xlsx")
     assert h.main(["save", "整理"]) == 1
     assert h.main(["save", "整理", "--removed-ok", "グラフはもう要らない"]) == 0
-    log = Path("history/LOG.md").read_text(encoding="utf-8")
+    log = Path("history_LOG.md").read_text(encoding="utf-8")
     assert "グラフ 1→0（わざと: グラフはもう要らない）" in log
 
 
@@ -596,7 +633,7 @@ def test_look_made_by_hand_before_init_py_is_kept_and_told(tmp_path, monkeypatch
     Path("make.py").write_text(SMALL_PY.replace("= 10", "= 11"), encoding="utf-8")
     h.main(["impact"])
     assert "保存し直されている" in capsys.readouterr().err
-    kept = next(Path("history").glob("replaced_*_book.xlsx"))
+    kept = next(Path(".").glob("history_replaced_*_book.xlsx"))
     assert openpyxl.load_workbook(kept).active.column_dimensions["A"].width == 44
 
 
@@ -718,7 +755,7 @@ def test_data_in_a_subfolder_is_versioned_and_rebuilds(tmp_path, monkeypatch):
     assert openpyxl.load_workbook("book.xlsx").active["A1"].value == 12
     assert h.main(["restore", "1"]) == 0
     assert Path("data/件数.csv").read_text(encoding="utf-8") == "10"
-    assert [x for x in Path("history").iterdir() if x.is_dir()] == []
+    assert [x.name for x in Path(".").iterdir() if x.is_dir()] == ["data"]
 
 
 def test_restore_keeps_edits_of_data_no_longer_used(tmp_path, monkeypatch):
@@ -732,7 +769,7 @@ def test_restore_keeps_edits_of_data_no_longer_used(tmp_path, monkeypatch):
     h.main(["save", "11月", "--wip"])
     Path("10月.csv").write_text("手で直した", encoding="utf-8")
     h.main(["restore", "1"])
-    assert next(Path("history").glob("replaced_*_10月.csv")).read_text(encoding="utf-8") == "手で直した"
+    assert next(Path(".").glob("history_replaced_*_10月.csv")).read_text(encoding="utf-8") == "手で直した"
 
 
 @pytest.mark.parametrize("formula", ["=SUM(OFFSET(B8,-6,0):B7)", "=SUM(INDEX(B:B,2):B7)", "=SUM(INDEX(B:B,2):INDEX(B:B,7))"])
@@ -1353,14 +1390,14 @@ def test_changed_results_are_shown_and_kept(proj, capsys):
     assert h.main(["save", "符号を変えた"]) == 0
     out = capsys.readouterr().out
     assert "まとめ!B1（合計）: 605 → -605" in out and "R3 まとめ 1 個（答えの分かっている値なし" in out
-    assert "まとめ!B1（合計）: 605 → -605" in Path("history/LOG.md").read_text(encoding="utf-8")
-    assert "605 → -605" in Path("history/0003_results.txt").read_text(encoding="utf-8")
+    assert "まとめ!B1（合計）: 605 → -605" in Path("history_LOG.md").read_text(encoding="utf-8")
+    assert "605 → -605" in Path("history_0003_results.txt").read_text(encoding="utf-8")
 
 
 @needs_office
 def test_results_are_compared_even_without_the_kept_file(proj, capsys):
     assert h.main(["save", "出発点"]) == 0
-    Path("history/results.json.gz").write_bytes(b"broken")
+    Path("history_results.json.gz").write_bytes(b"broken")
     edit(入力_B2=20)
     capsys.readouterr()
     h.main(["check"])
@@ -1395,7 +1432,7 @@ def test_index_points_at_numbers_written_in_formulas_and_live_settings(proj, cap
     assert "- 0.05: 集計!F33（R2）=C33*0.05" in out and "R2 集計 1 か所: 集計!F33（R2）=C33*0.05" in out
     assert "設定!A1（R4、隣の B1 を使う式 49 個）" in out and "旧設定!A1（R5、隣の B1 はどの式も使っていない）" in out
     h.main(["brief", "上乗せの率を0.05から0.08に変える", "--files"])
-    text = Path("brief/00_index.md").read_text(encoding="utf-8")
+    text = Path("brief_00_index.md").read_text(encoding="utf-8")
     assert "01_rules.md" in text and "brief --id" not in text and "集計!F33" in text
 
 
@@ -1553,10 +1590,10 @@ def test_chart_text_turned_into_none_is_stopped_and_fixed(tmp_path, monkeypatch,
     capsys.readouterr()
     assert h.main(["check"]) == 1
     assert "グラフの空の文字 1 か所が「None」に変わった" in capsys.readouterr().out
-    before = h.changes(h.Book(Path("history/0001_book.xlsx")), h.Book(Path("book.xlsx")))
+    before = h.changes(h.Book(Path("history_0001_book.xlsx")), h.Book(Path("book.xlsx")))
     assert h.main(["fix"]) == 0
-    assert h.none_added(Path("history/0001_book.xlsx"), Path("book.xlsx")) == 0 and list(Path("history").glob("replaced_*_book.xlsx"))
-    assert h.changes(h.Book(Path("history/0001_book.xlsx")), h.Book(Path("book.xlsx"))) == before
+    assert h.none_added(Path("history_0001_book.xlsx"), Path("book.xlsx")) == 0 and list(Path(".").glob("history_replaced_*_book.xlsx"))
+    assert h.changes(h.Book(Path("history_0001_book.xlsx")), h.Book(Path("book.xlsx"))) == before
     assert h.main(["check"]) == 0
 
 
@@ -1570,7 +1607,33 @@ def test_find_a_cell_address_and_layout_of_a_range(proj, capsys):
     h.main(["brief", "--find", "B8"])
     out = capsys.readouterr().out
     assert "まとめ!A1" in out and "まとめ!A3" in out and "まとめ!A2" not in out
+    h.main(["brief", "--find", "集計!B8"])
+    out = capsys.readouterr().out
+    assert "「集計!B8」 3 か所" in out and "まとめ!A1" in out and "まとめ!A3" in out and "まとめ!B1" in out      # 文1つと、見ている式2つ
     h.main(["brief", "--cell", "まとめ!A1:B6"])
     assert "結合 A5:B5" in capsys.readouterr().out
     h.main(["brief", "--cell", "集計!D1:E9"])
     assert "グラフ D2" in capsys.readouterr().out
+
+
+def test_first_brief_starts_the_history_but_check_does_not(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    make()
+    Path("~$book.xlsx").write_bytes(b"lock")
+    for cmd in (["check"], ["save", "いきなり保存"], ["impact"]):
+        assert h.main(cmd) == 1
+        assert "init book.xlsx を動かす" in capsys.readouterr().err
+    assert not list(Path(".").glob("history_*"))
+    assert h.main(["brief", "直したい"]) == 0
+    out = capsys.readouterr().out
+    assert "履歴がまだ無いので" in out and "history_state.json" in out and Path("history_0001_book.xlsx").exists()
+    h.main(["brief", "直したい"])
+    assert "履歴がまだ無いので" not in capsys.readouterr().out
+
+
+def test_first_brief_does_not_guess_between_two_books(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    make()
+    make("other.xlsx")
+    assert h.main(["brief", "直したい"]) == 1 and not list(Path(".").glob("history_*"))
+    assert "init ブック.xlsx" in capsys.readouterr().err
