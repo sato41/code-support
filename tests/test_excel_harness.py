@@ -1161,9 +1161,9 @@ def test_link_on_a_merge_adds_no_text(tmp_path, monkeypatch, capsys):
         for n in a.namelist():
             x = a.read(n)
             if n == "xl/worksheets/sheet1.xml":
-                x = x.replace(b'<hyperlink ref="A1"', b'<hyperlink ref="A1:C1"')
+                x, link = re.subn(rb'(<hyperlink [^>]*ref=)"A1"', rb'\1"A1:C1"', x)
                 x, done = re.subn(rb'<c r="A3".*?</c>', b'<c r="A3"/>', x)
-                assert done == 1 and b'ref="A1:C1"' in x
+                assert (link, done) == (1, 1)
             b.writestr(n, x)
     want = {("表", 1, 1): "会社", ("表", 1, 2): 5, ("表", 1, 4): "=COUNTA(A1:C3)"}
     assert h.Book(Path("book.xlsx")).cells == want
