@@ -45,14 +45,23 @@ from pathlib import Path
 
 try:
     import openpyxl
+    import openpyxl.cell._writer as cell_writer
+    import openpyxl.reader.excel
+    import openpyxl.worksheet._writer as sheet_writer
+    from openpyxl.cell.cell import Cell as XlCell
     from openpyxl.cell.cell import MergedCell
+    from openpyxl.cell.text import Text
     from openpyxl.formula import Tokenizer
     from openpyxl.utils import FORMULAE, column_index_from_string, get_column_letter
     from openpyxl.utils.datetime import to_excel
-    from openpyxl.worksheet._reader import WorksheetReader
+    from openpyxl.packaging.relationship import Relationship
+    from openpyxl.workbook._writer import WorkbookWriter
+    from openpyxl.worksheet._reader import WorksheetReader, WorkSheetParser
     from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
     from openpyxl.worksheet.worksheet import Worksheet
+    from openpyxl.writer.excel import ExcelWriter
+    from openpyxl.xml.functions import Element, SubElement, iterparse, whitespace
 except ImportError:
     sys.exit("openpyxl 3.1 以上が要る。pip install -U openpyxl を実行する")
 
@@ -136,9 +145,10 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
 """
 IN_XLSX = "済んだら impact で本人の変更を見て、confirm・check・save で取り込んでから直す。"
 IN_PY = "済んだら impact が止まって本人の変更を出すので、それを .py に移し、{book} を別の場所へ移してから impact をやり直す。"
-KEEP_UNDER = ("openpyxl の普通の読み書きと merge_cells で消える。直すコードの先頭に `import {stem}` と書き、結合し直すときは merge_cells でなく "
-              "ws.merged_cells.add('A1:B1') を使うと残る")
-HOW_XLSX = "Excel を直す。openpyxl で開いて保存すると、図形・ピボット・一部の入力規則などが落ちることがある（check が見つける）。グラフがあれば、保存した後に必ず python " + Path(__file__).name + " fix を動かす。\n   結合したセルの下に隠れた値は、" + KEEP_UNDER + "。"
+KEEP = "openpyxl の普通の読み書きで消える。直すコードの先頭に `import {stem}` と書くと残る"
+KEEP_UNDER = KEEP + "。結合し直すときは、merge_cells でなく ws.merged_cells.add('A1:B1') を使う"
+KEEP_SPILL = KEEP + "。式を変えるときは ws['A1'].value.text を書き換える"
+HOW_XLSX = "Excel を直す。openpyxl で開いて保存すると、図形・ピボット・一部の入力規則などが落ちることがある（check が見つける）。グラフがあれば、保存した後に必ず python " + Path(__file__).name + " fix を動かす。\n   結合したセルの下に隠れた値は、" + KEEP_UNDER + "。\n   " + "スピルの式の印は、" + KEEP_SPILL + "。\n   " + '空の文字（""）が入ったセルとふりがなも、' + KEEP + "。"
 HOW_PY = "正本の .py だけを直す。{book} は .py から作り直されるので直接直さない。"
 
 
@@ -189,8 +199,105 @@ def unmerge_cells(self, range_string=None, start_row=None, start_column=None, en
             del self._cells[k]
 
 
+class Kept(str):
+    """ブックから読んだ文字のうち、普通の openpyxl が書き戻さないもの。空の文字か、ふりがなの付いた文字。"""
+    ruby: tuple = ()      # (初め, 終わり, 読み) の並び
+    ruby_look: dict = {}      # 種類（ひらがな・カタカナ）とそろえ方
+
+
+def kept_text(node, s: str | None = None) -> str:
+    if s and not any(x.tag.endswith("}rPh") for x in node):
+        return s
+    x = Text.from_tree(node)
+    s = x.content.replace("x005F_", "") if s is None else s      # 置き換えは元の openpyxl と同じ
+    if s and not x.phonetic:
+        return s
+    k = Kept(s)
+    k.ruby = tuple((p.sb, p.eb, p.t or "") for p in x.phonetic)
+    if x.phoneticPr:
+        k.ruby_look = {n: v for n in ("type", "alignment") if (v := getattr(x.phoneticPr, n))}
+    return k
+
+
+def read_string_table(source) -> list[str]:
+    out = []
+    for _, node in iterparse(source):
+        if node.tag.endswith("}si"):
+            out.append(kept_text(node))
+            node.clear()
+    return out
+
+
+def parse_cell(self, element, inner=WorkSheetParser.parse_cell):
+    got = inner(self, element)
+    v = got["value"]
+    if isinstance(v, ArrayFormula) and element.get("cm", "0") != "0":
+        v.spill = True
+    elif type(v) is str and element.get("t") == "inlineStr":
+        got["value"] = kept_text(next(x for x in element if x.tag.endswith("}is")), v)
+    return got
+
+
+def check_string(self, value, inner=XlCell.check_string):
+    return value if isinstance(value, Kept) else inner(self, value)
+
+
+def set_attributes(cell, styled=None, inner=cell_writer._set_attributes):
+    value, attrs = inner(cell, styled)
+    if getattr(value, "spill", False):
+        attrs["cm"] = "1"
+        cell.parent.parent.has_spill = True
+    return value, attrs
+
+
+def write_cell(xf, worksheet, cell, styled=None, inner=cell_writer.write_cell):
+    v = cell._value
+    if not isinstance(v, Kept) or cell.data_type != "s":
+        return inner(xf, worksheet, cell, styled)
+    el = Element("c", cell_writer._set_attributes(cell, styled)[1])
+    body = SubElement(el, "is")
+    t = SubElement(body, "t")
+    t.text = str(v)
+    whitespace(t)
+    for sb, eb, s in v.ruby:
+        t = SubElement(SubElement(body, "rPh", {"sb": str(sb), "eb": str(eb)}), "t")
+        t.text = s
+        whitespace(t)
+    if v.ruby_look:
+        SubElement(body, "phoneticPr", {"fontId": "0", **v.ruby_look})
+    xf.write(el)
+
+
+class SpillPart:
+    """「この配列の式はスピルする」という印の説明。Excel が書くものと同じ形。"""
+    path, mime_type = "/xl/metadata.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"
+    data = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray">'
+            '<metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" '
+            'rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes>'
+            '<futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/>'
+            '</ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>')
+
+
+def write_worksheets(self, inner=ExcelWriter._write_worksheets):
+    self.workbook.has_spill = False
+    inner(self)
+    if self.workbook.has_spill:
+        self._archive.writestr(SpillPart.path[1:], SpillPart.data)
+        self.manifest.append(SpillPart)
+
+
+def write_rels(self, inner=WorkbookWriter.write_rels):
+    if getattr(self.wb, "has_spill", False):
+        self.rels.append(Relationship(type="sheetMetadata", Target="metadata.xml"))
+    return inner(self)
+
+
 # このファイルを import したコードでも効く
 WorksheetReader.bind_merged_cells, WorksheetReader.bind_hyperlinks, Worksheet.unmerge_cells = bind_merged_cells, bind_hyperlinks, unmerge_cells
+openpyxl.reader.excel.read_string_table, WorkSheetParser.parse_cell, XlCell.check_string = read_string_table, parse_cell, check_string
+cell_writer._set_attributes, sheet_writer.write_cell = set_attributes, write_cell
+ExcelWriter._write_worksheets, WorkbookWriter.write_rels = write_worksheets, write_rels
 
 
 def plain(v):
@@ -342,12 +449,19 @@ class Book:
         self.cells: dict[Cell, object] = {}
         self.formats: dict[Cell, str] = {}
         self.under: list[Cell] = []      # 結合の下に隠れた値
+        self.spills: set[Cell] = set()      # スピルする式
+        self.blanks: list[Cell] = []      # 空の文字（""）が入ったセル。空のセルとは違い、COUNTA などで数えられる
+        self.ruby: dict[str, list[Cell]] = collections.defaultdict(list)      # ふりがなの付いた文字 → 場所
         self.tables: dict[str, tuple] = {}      # 名前 → (範囲, 列名, 見出しの行数, 集計の行数)
         self.rules: dict[tuple, str] = {}      # (シート, 範囲) → 入力規則の中身
         self.rule_formulas: dict[tuple, list[str]] = {}
         self.names: dict[tuple, str] = {(None, k.lower()): same(v.attr_text) for k, v in wb.defined_names.items()}
         for ws in wb.worksheets:
             for (r, col), c in ws._cells.items():      # iter_rows は、離れた所に書式だけのセルがあると、間の空のセルを全部作って止まる
+                if isinstance(c.value, Kept):
+                    (self.ruby[str(c.value)] if c.value.ruby else self.blanks if c.value == "" else []).append((ws.title, r, col))
+                elif getattr(c.value, "spill", False):
+                    self.spills.add((ws.title, r, col))
                 if c.value not in (None, ""):
                     self.cells[(ws.title, r, col)] = plain(c.value)
                     self.formats[(ws.title, r, col)] = re.sub(r'[\\"]', "", c.number_format).lower()      # Excel は保存時に \\ や " を足すことがある
@@ -1210,6 +1324,39 @@ def lost_under(old: Book, new: Book, gone: dict[Cell, Cell]) -> list[Cell]:
     return out
 
 
+PLAIN_TOTAL = re.compile(r"=(?:SUM|AVERAGE|MAX|MIN|COUNT|MEDIAN|LARGE|SMALL|PRODUCT)\([^()]*\)", re.I)
+
+
+def lost_marks(old: Book, new: Book) -> list[tuple[str, list[Cell], str]]:
+    """openpyxl の普通の読み書きで落ちて、式の結果が変わるもの。（何が、場所、残し方）"""
+    out = []
+    arrays = {c for c, v in new.cells.items() if isinstance(v, str) and v.startswith("{=")} - new.spills
+    text = {(c[0], old.cells[c].rpartition("}@")[0]) for c in old.spills}
+    if gone := [c for c in arrays if c in old.spills or (c[0], new.cells[c].rpartition("}@")[0]) in text]:
+        out.append(("スピルの式が、決まった範囲だけの配列の式になった", gone, KEEP_SPILL))
+    if old.blanks and not new.blanks:      # 全部消えたときだけ。一部だけなら、値を入れたか、わざと消した
+        rows: dict[tuple, list[int]] = collections.defaultdict(list)
+        for c in sorted(old.blanks):
+            if c not in new.cells and c[0] in new.sheets:
+                rows[c[0], c[2]].append(c[1])
+        hit = set()
+        for f in new.formulas:
+            if not PLAIN_TOTAL.fullmatch(new.formulas[f]):      # 文字を飛ばす合計などは変わらない
+                for s, r1, c1, r2, c2 in new.refs(f)[0]:
+                    for col in [c1] if c1 == c2 else [k[1] for k in rows if k[0] == s and c1 <= k[1] <= c2]:
+                        at = rows.get((s, col), [])
+                        i = bisect.bisect_left(at, r1)
+                        if i < len(at) and at[i] <= r2:
+                            hit.add((s, at[i], col))
+        if hit:
+            out.append(('空の文字（""）が入ったセルが全部、空のセルになった。COUNTA や = で見ている式の結果が変わる', sorted(hit), KEEP))
+    if any("PHONETIC(" in f.upper() for f in new.formulas.values()):
+        now = {v for v in new.cells.values() if isinstance(v, str)}
+        if gone := [c for t, cells in old.ruby.items() if t in now and t not in new.ruby for c in cells]:
+            out.append(("ふりがなが消えた。PHONETIC の結果が変わる", gone, KEEP))
+    return out
+
+
 def two(a, b) -> str:
     """前 → 後。長くて初めが同じなら、違う所の前後だけを出す。"""
     p, q = str(a), str(b)
@@ -1652,6 +1799,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         lost.append(f"値に変わった式 {len(flat)} 個（{some(flat, 3)}）")
     if dropped := lost_under(old, book, gone):
         lost.append(f"結合の下に隠れていた値 {len(dropped)} 個（{some(dropped, 3)}。見えないが式からは使われる。{KEEP_UNDER.format(stem=Path(__file__).stem)}）")
+    lost += [f"{what}（{some(cells, 3)}。{how.format(stem=Path(__file__).stem)}）" for what, cells, how in lost_marks(old, book)]
     if len(book.under) > len(old.under):
         warn.append(f"結合の下に隠れた値が増えた {len(old.under)}→{len(book.under)}（見えないが式からは使われる）: {some([c for c in book.under if c not in old.under] or book.under, 3)}")
     if lost:

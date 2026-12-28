@@ -1,4 +1,5 @@
 """excel_harness.py のテスト。小さなブックを実際に作り、コマンドと同じ入口から動かす。"""
+import html
 import re
 import shutil
 import subprocess
@@ -1654,3 +1655,89 @@ def test_first_brief_does_not_guess_between_two_books(tmp_path, monkeypatch, cap
     make("other.xlsx")
     assert h.main(["brief", "直したい"]) == 1 and not list(Path(".").glob("history_*"))
     assert "init ブック.xlsx" in capsys.readouterr().err
+
+
+# ---- openpyxl の普通の読み書きで、黙って落ちるもの ----
+SPILL = '<c r="D1" cm="1"><f t="array" ref="D1:D3">_xlfn.UNIQUE(A1:A3)</f></c>'
+YOMI = '<c r="A1" t="inlineStr"><is><t>東京</t><rPh sb="0" eb="1"><t>トウ</t></rPh><rPh sb="1" eb="2"><t>キョウ</t></rPh><phoneticPr fontId="1" type="Hiragana"/></is></c>'
+EMPTY = '<c r="B1" t="inlineStr"><is><t></t></is></c>'
+
+
+def raw_book(name, *cells):
+    """A1〜A3・B1・D1・E1 のうち、渡した XML のセルに置き換えたブック。"""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "表"
+    ws["A1"], ws["A2"], ws["A3"], ws["B1"], ws["D1"], ws["E1"] = "東京", "大阪", "東京", 1, 2, 3
+    wb.save("plain.xlsx")
+    with zipfile.ZipFile("plain.xlsx") as a, zipfile.ZipFile(name, "w") as b:
+        for n in a.namelist():
+            x = a.read(n).decode("utf-8")
+            if n == "xl/worksheets/sheet1.xml":
+                for c in cells:
+                    at = re.search(r'r="(\w+)"', c)[1]
+                    x, done = re.subn(rf'<c r="{at}".*?</c>', lambda m: c, x)
+                    assert done == 1
+            b.writestr(n, x)
+
+
+def sheet_xml(name="book.xlsx"):
+    with zipfile.ZipFile(name) as z:
+        return html.unescape(z.read("xl/worksheets/sheet1.xml").decode("utf-8")), z.namelist()
+
+
+@needs_office
+@pytest.mark.parametrize("cells, want, mark", [
+    ((SPILL,), "スピルの式が、決まった範囲だけの配列の式になった", 'cm="1"'),
+    ((EMPTY, '<c r="E1"><f>COUNTA(A1:B3)</f></c>'), "空の文字", "<t></t>|<t/>|<t />"),
+    ((YOMI, '<c r="E1"><f>PHONETIC(A1)</f></c>'), "ふりがなが消えた", '<rPh sb="1" eb="2"><t>キョウ</t></rPh><phoneticPr fontId="0" type="Hiragana"'),
+])
+def test_things_openpyxl_drops_are_ng_and_kept_by_import(tmp_path, monkeypatch, capsys, cells, want, mark):
+    monkeypatch.chdir(tmp_path)
+    shutil.copy(h.__file__, tmp_path)
+    raw_book("book.xlsx", *cells)
+    first = Path("book.xlsx").read_bytes()
+    assert h.main(["init", "book.xlsx"]) == 0
+    by_ai("", "wb.active['H1'] = 'メモ'")
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    assert want in capsys.readouterr().out
+    Path("book.xlsx").write_bytes(first)
+    by_ai("import excel_harness\n", "wb.active['H1'] = 'メモ'")
+    by_ai("import excel_harness\n", "wb.active.insert_cols(9); wb.active['H2'] = wb.active['A1'].value")      # 自分で保存したものを、もう一度開く
+    h.main(["check"])
+    assert want not in capsys.readouterr().out
+    assert re.search(mark, sheet_xml()[0])
+
+
+def test_spill_part_is_written_only_when_needed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    raw_book("book.xlsx", SPILL)
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb.save("a.xlsx")
+    assert openpyxl.load_workbook("a.xlsx").active["D1"].value.spill
+    with zipfile.ZipFile("a.xlsx") as z:
+        assert b"dynamicArrayProperties" in z.read("xl/metadata.xml")
+        assert b'PartName="/xl/metadata.xml"' in z.read("[Content_Types].xml") and b"relationships/sheetMetadata" in z.read("xl/_rels/workbook.xml.rels")
+    wb.active["D1"] = 5
+    wb.save("b.xlsx")
+    assert "xl/metadata.xml" not in sheet_xml("b.xlsx")[1]
+
+
+def test_empty_text_written_by_ai_is_an_empty_cell(tmp_path, monkeypatch):
+    """読んだ空の文字は残すが、AI が "" を入れて消したセルは、今までどおり空のセルにする。"""
+    monkeypatch.chdir(tmp_path)
+    raw_book("book.xlsx", EMPTY)
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb.active["A2"] = ""
+    wb.save("book.xlsx")
+    assert h.Book(Path("book.xlsx")).blanks == [("表", 1, 2)]
+
+
+@pytest.mark.parametrize("formula, want", [("SUM(A1:B3)", False), ("COUNTA(B:B)", True), ("B1", True), ("A2&amp;A3", False), ("SUM(A1:B3)+B1", True)])
+def test_empty_text_matters_only_when_a_formula_sees_it(tmp_path, monkeypatch, formula, want):
+    monkeypatch.chdir(tmp_path)
+    raw_book("old.xlsx", EMPTY, f'<c r="E1"><f>{formula}</f></c>')
+    raw_book("new.xlsx", '<c r="B1"/>', f'<c r="E1"><f>{formula}</f></c>')
+    got = h.lost_marks(h.Book(Path("old.xlsx")), h.Book(Path("new.xlsx")))
+    assert [cells for _, cells, _ in got] == ([[("表", 1, 2)]] if want else [])

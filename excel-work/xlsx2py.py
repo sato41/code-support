@@ -17,6 +17,7 @@ import zipfile
 from pathlib import Path
 
 import openpyxl
+from openpyxl.cell.cell import ERROR_CODES
 from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.descriptors import Alias
 from openpyxl.descriptors.nested import NestedText
@@ -24,6 +25,7 @@ from openpyxl.descriptors.serialisable import Serialisable
 from openpyxl.formula.translate import Translator
 from openpyxl.styles.proxy import StyleProxy
 from openpyxl.utils import get_column_letter as CL
+from openpyxl.utils.datetime import CALENDAR_MAC_1904
 from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.worksheet._reader import WorksheetReader, WorkSheetParser
 from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
@@ -78,10 +80,10 @@ def fill(ws, start, last_row, formula):
         ws[f"{{col}}{{r}}"] = Translator(formula, origin=start).translate_formula(f"{{col}}{{r}}")
 
 
-def text(ws, cell, s):
-    """= で始まる文字を、式でなく文字として入れる。"""
+def text(ws, cell, s, kind="s"):
+    """= で始まる文字や #N/A などの文字を、式やエラー値でなく文字として入れる（kind が "e" ならエラー値として）。"""
     ws[cell].value = s
-    ws[cell].data_type = "s"
+    ws[cell].data_type = kind
 
 
 def style(ws, n, ranges):
@@ -273,8 +275,8 @@ def sheet(ws, code, styles, lost):
             continue
         if isinstance(v, DataTableFormula):
             lost.append(f"{ws.title}!{cell.coordinate}: データテーブル（What-If）の式")
-        elif isinstance(v, str) and v.startswith("=") and cell.data_type != "f":
-            special.append(f"text(ws, {cell.coordinate!r}, {v!r})")
+        elif isinstance(v, str) and cell.data_type in ("s", "e") and (v.startswith("=") or (v in ERROR_CODES) != (cell.data_type == "e")):
+            special.append(f"text(ws, {cell.coordinate!r}, {v!r})" if cell.data_type == "s" else f"text(ws, {cell.coordinate!r}, {v!r}, 'e')")
         else:
             puts.setdefault(r, []).append((c, code.obj(v)))
     blocks = []                                                                             # 横に続く値を1行に、同じ幅で下に続けば1つに
@@ -396,6 +398,9 @@ def lost_parts(path):
             n = sum(word in x.lower() and not x.endswith(".rels") for x in names)
             if n:
                 out.append(f"{label} {n} 個")
+        cells = [z.read(x) for x in names if x == "xl/sharedStrings.xml" or x.startswith("xl/worksheets/sheet")]
+        if any(b"PHONETIC(" in x for x in cells) and any(re.search(rb"<(?:\w+:)?rPh[ >]", x) for x in cells):      # ふりがなは多くのブックにあるので、使う式があるときだけ
+            out.append("ふりがな（PHONETIC の結果が変わる）")
         sp = ext = 0
         for x in names:
             if x.startswith("xl/drawings/drawing"):
@@ -415,6 +420,9 @@ def convert(src, dst):
     for m in dict.fromkeys(str(w.message).strip() for w in warned):
         lost.append("ヘッダー・フッターの一部" if "header or footer" in m else f"openpyxl の警告「{m}」")
     funcs, book = [], []
+    if wb.epoch == CALENDAR_MAC_1904:
+        code.imports.add("from openpyxl.utils.datetime import CALENDAR_MAC_1904")
+        book.append("wb.epoch = CALENDAR_MAC_1904      # 日付を1904年から数えるブック")
     base = code.obj(wb._fonts[0])                                                           # 列幅の単位は標準の字で決まる
     book.append(f"wb._fonts = IndexedList([{base}])")
     book.append(f"wb._named_styles['Normal'].font = {base}")
@@ -453,6 +461,8 @@ def diff(a, b):
     A, B, out = openpyxl.load_workbook(a, rich_text=True), openpyxl.load_workbook(b, rich_text=True), []
     if [w.title for w in A.worksheets] != [w.title for w in B.worksheets]:
         return [f"シートの並び: {A.sheetnames} → {B.sheetnames}"]
+    if A.epoch != B.epoch:
+        out.append("日付の数え始め（1900年か1904年か）")
     code = Code()
     std = B._named_styles["Normal"].font if "Normal" in B._named_styles.names else None
     if not code.obj(A._fonts[0]) == code.obj(B._fonts[0]) == code.obj(std):
@@ -481,7 +491,7 @@ def diff(a, b):
         for k in set(x._cells) | set(y._cells):
             p, q = x._cells.get(k), y._cells.get(k)
             u, v = (None if c is None or c.value == "" else c.value for c in (p, q))
-            if code.obj(u) != code.obj(v) if not isinstance(u, DataTableFormula) else True:
+            if code.obj(u) != code.obj(v) or isinstance(u, str) and p.data_type != q.data_type if not isinstance(u, DataTableFormula) else True:
                 n.setdefault("値・式", []).append(k)
             if shown(0, k) != shown(1, k):
                 n.setdefault("書式", []).append(k)

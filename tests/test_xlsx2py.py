@@ -1,4 +1,5 @@
 """xlsx2py.py のテスト。変換した .py が動き、同じ中身の Excel を作り直せることを確かめる。"""
+import datetime
 import os
 import re
 import shutil
@@ -384,3 +385,50 @@ def test_empty_text_in_a_chart_stays_empty(tmp_path):
     subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True, capture_output=True)
     with zipfile.ZipFile(tmp_path / "again.xlsx") as z:
         assert b"None" not in z.read("xl/charts/chart1.xml")
+
+
+def test_dates_from_1904_stay_the_same(tmp_path):
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904
+    wb = openpyxl.Workbook()
+    wb.epoch = CALENDAR_MAC_1904
+    wb.active["A1"], wb.active["B1"] = datetime.datetime(2020, 1, 5), "=A1+1"
+    wb.save(tmp_path / "book.xlsx")
+    r = subprocess.run([sys.executable, str(TOOL), "book.xlsx", "make.py"], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, r.stdout + r.stderr
+    subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True, capture_output=True)
+    for name in ("book.xlsx", "again.xlsx"):
+        with zipfile.ZipFile(tmp_path / name) as z:
+            assert b'date1904="1"' in z.read("xl/workbook.xml") and b"<v>42373</v>" in z.read(SHEET), name
+    sys.path.insert(0, str(TOOL.parent))
+    import xlsx2py
+    wb.epoch = openpyxl.utils.datetime.WINDOWS_EPOCH
+    wb.save(tmp_path / "moved.xlsx")
+    assert xlsx2py.diff(tmp_path / "book.xlsx", tmp_path / "moved.xlsx") == ["日付の数え始め（1900年か1904年か）"]
+
+
+def test_error_names_typed_as_text_stay_text(tmp_path):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"], ws["B1"], ws["C1"], ws["D1"], ws["E1"] = "#N/A", "#N/A", "=IFERROR(A1,1)", "x#N/A", "#SPILL!"
+    ws["A1"].data_type, ws["E1"].data_type = "s", "e"
+    wb.save(tmp_path / "book.xlsx")
+    r = subprocess.run([sys.executable, str(TOOL), "book.xlsx", "make.py"], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, r.stdout + r.stderr
+    subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True, capture_output=True)
+    got = openpyxl.load_workbook(tmp_path / "again.xlsx").active
+    assert [(c.value, c.data_type) for c in got[1]] == [("#N/A", "s"), ("#N/A", "e"), ("=IFERROR(A1,1)", "f"), ("x#N/A", "s"), ("#SPILL!", "e")]
+    ws["A1"].data_type = "e"
+    wb.save(tmp_path / "wrong.xlsx")
+    sys.path.insert(0, str(TOOL.parent))
+    import xlsx2py
+    assert xlsx2py.diff(tmp_path / "book.xlsx", tmp_path / "wrong.xlsx") == ["Sheet: 値・式 1 か所（A1）"]
+
+
+@pytest.mark.parametrize("formula, told", [("PHONETIC(A1)", True), ("LEN(A1)", False)])
+def test_lost_readings_are_told_when_a_formula_uses_them(tmp_path, formula, told):
+    wb = openpyxl.Workbook()
+    wb.active["A1"], wb.active["B1"] = "XYZ", "=" + formula
+    wb.save(tmp_path / "plain.xlsx")
+    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET, (b"<t>XYZ</t>", '<t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh>'.encode()))
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert ("ふりがな" in r.stdout.decode("utf-8")) == told and r.returncode == int(told)
