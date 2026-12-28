@@ -134,3 +134,83 @@ def test_works_with_openpyxl_outside_the_standard_place(tmp_path):
     wb.save(tmp_path / "book.xlsx")
     r = subprocess.run([str(py), str(TOOL), "book.xlsx", "make.py"], cwd=tmp_path, capture_output=True, env={**os.environ, "PYTHONPATH": str(tmp_path / "lib")})
     assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8", "replace")
+
+
+def edit(src, dst, part, *pairs):
+    """Excel のほかの部品はそのままに、1つの XML の文字だけを替える（openpyxl が書かない形を作る）。"""
+    with zipfile.ZipFile(src) as a, zipfile.ZipFile(dst, "w") as b:
+        for n in a.namelist():
+            d = a.read(n)
+            for old, new in pairs if n == part else ():
+                assert old in d
+                d = d.replace(old, new)
+            b.writestr(n, d)
+
+
+SHEET = "xl/worksheets/sheet1.xml"
+
+
+def test_cells_and_rows_cleared_on_a_coloured_row_or_column_stay_clear(tmp_path):
+    """色の付いた行や列の上で、色を消したセルや行。openpyxl は標準の書式の空セルを書かず、下の色が出てしまう。"""
+    from openpyxl.styles import PatternFill
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"], ws["C3"], ws["D3"] = 1, 7, 8
+    ws.row_dimensions[3].fill = ws.column_dimensions["F"].fill = PatternFill("solid", fgColor="FFFF00")
+    ws["F5"], ws["A6"] = 7, 1
+    wb.save(tmp_path / "plain.xlsx")
+    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET,
+         (b'<c r="C3" t="n"><v>7</v></c>', b'<c r="C3"/>'), (b'<c r="F5" t="n"><v>7</v></c>', b'<c r="F5"/>'), (b'<row r="6">', b'<row r="6" s="0" customFormat="1">'))
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
+    subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True)
+    got = openpyxl.load_workbook(tmp_path / "again.xlsx").active
+    assert {(3, 3), (5, 6)} <= set(got._cells) and got["C3"].fill.fill_type is got["F5"].fill.fill_type is None
+    assert got.row_dimensions[6]._style is not None and got.row_dimensions[6].fill.fill_type is None
+    # 消えたときに黙らない
+    sys.path.insert(0, str(TOOL.parent))
+    import xlsx2py
+    edit(tmp_path / "book.xlsx", tmp_path / "lost.xlsx", SHEET, (b'<c r="C3"/>', b""), (b'<c r="F5"/>', b""))
+    assert xlsx2py.diff(tmp_path / "book.xlsx", tmp_path / "lost.xlsx") == ["Sheet: 書式 2 か所（C3, F5）"]
+    edit(tmp_path / "book.xlsx", tmp_path / "lost2.xlsx", SHEET, (b' s="0" customFormat="1"', b""))
+    assert xlsx2py.diff(tmp_path / "book.xlsx", tmp_path / "lost2.xlsx") == ["Sheet: 列幅・行の高さ・非表示・列や行まるごとの書式"]
+
+
+def test_diff_reports_a_lost_whole_column_look_but_not_a_plain_one(tmp_path):
+    sys.path.insert(0, str(TOOL.parent))
+    import xlsx2py
+    from openpyxl.styles import Alignment, PatternFill
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = 1
+    ws.column_dimensions["C"].width = 20
+    ws.row_dimensions[4].alignment = Alignment(wrapText=False, indent=1)
+    wb.save(tmp_path / "b.xlsx")
+    ws.column_dimensions["C"].fill = PatternFill("solid", fgColor="FFFF00")
+    wb.save(tmp_path / "a.xlsx")
+    assert xlsx2py.diff(tmp_path / "a.xlsx", tmp_path / "b.xlsx") == ["Sheet: 列幅・行の高さ・非表示・列や行まるごとの書式"]
+    edit(tmp_path / "b.xlsx", tmp_path / "plain.xlsx", "xl/styles.xml", (b'<alignment indent="1"/>', b'<alignment horizontal="general" wrapText="0"/>'))      # 番号は違うが、標準と同じ見た目の行
+    r = run(tmp_path, "plain.xlsx", "make.py")
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
+
+
+def test_row_look_that_is_not_in_force_is_reported(tmp_path):
+    from openpyxl.styles import PatternFill
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    wb.active.row_dimensions[3].fill = PatternFill("solid", fgColor="FFFF00")
+    wb.save(tmp_path / "plain.xlsx")
+    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET, (b' customFormat="1"', b""))
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 1 and "効いていない行の書式 1 行" in r.stdout.decode("utf-8")
+
+
+def test_print_options_libreoffice_spells_out_are_not_a_difference(tmp_path):
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    wb.active.oddHeader.center.text = "表"
+    wb.active.print_options.horizontalCentered = True
+    wb.save(tmp_path / "plain.xlsx")
+    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", SHEET, (b'<printOptions ', b'<printOptions gridLinesSet="true" headings="false" '), (b"<headerFooter>", b'<headerFooter differentFirst="false" differentOddEven="false">'))
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")

@@ -202,7 +202,10 @@ LOOK = ("font", "fill", "border", "alignment", "number_format", "protection")
 def number(code, styles, x):
     """セル・行・列の書式が、STYLES の何番か。"""
     if x._style not in styles["seen"]:
-        styles["seen"][x._style] = "(" + ", ".join(code.obj(getattr(x, n)) for n in LOOK) + ")"
+        t = [code.obj(getattr(x, n)) for n in LOOK]
+        if look(code, x) == look(code, RowDimension(x.parent)):                             # 標準と同じ中身は openpyxl が書かず、下の行や列の色が出てしまう
+            t[3] = "Alignment(horizontal='general')"
+        styles["seen"][x._style] = "(" + ", ".join(t) + ")"
     return styles["ids"].setdefault(styles["seen"][x._style], len(styles["ids"]))
 
 
@@ -260,9 +263,10 @@ def sheet(ws, code, styles, lost):
         L.append(f"put(ws, '{CL(a)}{r}', [{lines[0]}])" if len(lines) == 1 else
                  f"put(ws, '{CL(a)}{r}', [\n        " + ",\n        ".join(lines) + "])")
     L += [t for _, _, t in sorted(fills)] + special
-    by = {}
+    by = {}                                                                                 # under＝書式のある列。その上や、書式のある行の上では、標準の書式の空セルや行も書く
+    under = {c for d in ws.column_dimensions.values() if d.has_style for c in range(d.min, d.max + 1)}
     for k, cell in cells.items():
-        if cell.has_style:
+        if cell.has_style or cell.value in (None, "") and (k[1] in under or k[0] in ws.row_dimensions and ws.row_dimensions[k[0]].has_style):
             by.setdefault(number(code, styles, cell), []).append(k)
     L += [f"style(ws, {n}, {rects(ks)!r})" for n, ks in sorted(by.items())]
     for (r, c), cell in sorted(cells.items()):
@@ -283,7 +287,7 @@ def sheet(ws, code, styles, lost):
     for n, dims in (("column", ws.column_dimensions), ("row", ws.row_dimensions)):
         by = {}
         for k, d in sorted(dims.items(), key=lambda kv: kv[0] if n == "row" else kv[1].min or 0):
-            if d.has_style:
+            if d.has_style or n == "row" and d._style is not None and under:
                 ks = by.setdefault(number(code, styles, d), [])
                 if n == "row" and ks and ks[-1][1] == k - 1:
                     ks[-1][1] = k
@@ -349,13 +353,15 @@ def lost_parts(path):
             n = sum(word in x.lower() and not x.endswith(".rels") for x in names)
             if n:
                 out.append(f"{label} {n} 個")
-        sp = ext = 0
+        sp = ext = idle = 0
         for x in names:
             if x.startswith("xl/drawings/drawing"):
                 sp += len(re.findall(rb"<xdr:sp[ >]", z.read(x)))
             elif x.startswith("xl/worksheets/sheet"):
                 ext += bool(re.search(rb"<x14:(conditionalFormatting|dataValidation|sparkline)", z.read(x)))
+                idle += sum(re.search(rb' s="[1-9]', t) is not None and b"customFormat=" not in t for t in re.findall(rb"<row [^>]*>", z.read(x)))
         out += [f"図形・テキストボックス {sp} 個"] * bool(sp) + [f"新しい形の条件付き書式・入力規則・スパークライン（{ext} シート）"] * bool(ext)
+        out += [f"番号だけあって効いていない行の書式 {idle} 行（作り直すと色などが付く）"] * bool(idle)
         out += ["動的配列（スピル）の式"] * ("xl/metadata.xml" in names)
     return out
 
@@ -398,7 +404,7 @@ def convert(src, dst):
 def norm(t):
     """見た目に関係ない書き方の差（小数の最後の桁、配置の False と空）をそろえる。"""
     t = re.sub(r"\d+\.\d{8,}", lambda m: f"{float(m[0]):.10g}", str(t))
-    return re.sub(r"\w+=(False|0\.0|0)(, |(?=\)))", "", t) if t.startswith("Alignment(") else t
+    return re.sub(r"\w+=(False|0\.0|0|'general')(, |(?=\)))", "", t) if t.startswith("Alignment(") else t
 
 
 def diff(a, b):
@@ -410,9 +416,22 @@ def diff(a, b):
     std = B._named_styles["Normal"].font if "Normal" in B._named_styles.names else None
     if not code.obj(A._fonts[0]) == code.obj(B._fonts[0]) == code.obj(std):
         out.append("標準の字（列幅の単位が変わる）")
-    same = {}
+    same, looks, kinds = {}, {}, {}
+
+    def seen(o):                                                                            # 書式に番号を付ける。見た目が同じなら同じ番号
+        k = (id(o.parent.parent), tuple(o._style or ()))
+        if k not in looks:
+            looks[k] = kinds.setdefault(tuple(look(code, o)), f"書式{len(kinds) + 1}")
+        return looks[k]
+
     for x, y in zip(A.worksheets, B.worksheets):
         n = {}
+        cols = [{c: d for d in s.column_dimensions.values() if d.has_style for c in range(d.min, d.max + 1)} for s in (x, y)]
+
+        def below(i, k):                                                                    # セルが無い所に見えている書式。行、列、標準の順
+            s = (x, y)[i]
+            d = s.row_dimensions[k[0]] if k[0] in s.row_dimensions else None
+            return seen(d if d is not None and d._style is not None else cols[i].get(k[1]) or RowDimension(s))
         for k in set(x._cells) | set(y._cells):
             p, q = x._cells.get(k), y._cells.get(k)
             u, v = (None if c is None or c.value == "" else c.value for c in (p, q))
@@ -426,30 +445,21 @@ def diff(a, b):
                     n.setdefault("書式", []).append(k)
                 if (p.comment and p.comment.text) != (q.comment and q.comment.text) or (p.hyperlink and p.hyperlink.target) != (q.hyperlink and q.hyperlink.target):
                     n.setdefault("リンク・メモ", []).append(k)
-            elif p is not None and q is None and p.has_style:
+            elif None in (p, q) and not isinstance(p or q, MergedCell) and seen(p or q) != below(int(q is None), k):
                 n.setdefault("書式", []).append(k)
         out += [f"{x.title}: {t} {len(ks)} か所（{', '.join(CL(c) + str(r) for r, c in sorted(ks)[:5])}）" for t, ks in n.items()]
 
         def dims(s):
-            seen = {}
-
-            def of(d):                                                                      # 行や列まるごとの書式。標準の書式と同じなら None
-                if not d.has_style:
-                    return None
-                k = tuple(d._style)
-                if k not in seen:
-                    seen[k] = look(code, d)
-                    seen[k] = None if seen[k] == look(code, RowDimension(s)) else seen[k]
-                return seen[k]
-            rows = {k: (d.height, d.hidden, of(d)) for k, d in s.row_dimensions.items()}
-            return {k: (d.width, d.hidden, d.min, d.max, of(d)) for k, d in s.column_dimensions.items()}, {k: v for k, v in rows.items() if any(v)}
+            plain = seen(RowDimension(s))
+            rows = {k: (d.height, d.hidden, None if d._style is None or seen(d) == plain and not any(cols) else seen(d)) for k, d in s.row_dimensions.items()}      # 標準の書式の行は、下に列の書式があるときだけ意味がある
+            return {k: (d.width, d.hidden, d.min, d.max, seen(d)) for k, d in s.column_dimensions.items()}, {k: v for k, v in rows.items() if any(v)}
         for label, f in (("列幅・行の高さ・非表示・列や行まるごとの書式", dims), ("結合", lambda s: sorted(map(str, s.merged_cells.ranges))),
                          ("入力規則", lambda s: [code.obj(d) for d in s.data_validations.dataValidation]),
                          ("条件付き書式", lambda s: [(str(r.sqref), code.obj(q)) for r in s.conditional_formatting for q in r.rules]),
                          ("グラフ", lambda s: [(code.obj(c.anchor), xml(c._write())) for c in s._charts]), ("画像", lambda s: len(s._images)),
                          ("テーブル", lambda s: [code.obj(t) for t in s.tables.values()]), ("ウィンドウ枠・表示", lambda s: (s.freeze_panes, s.sheet_state, s.sheet_view.showGridLines, s.sheet_view.zoomScale)),
                          ("フィルター", lambda s: code.obj(s.auto_filter)), ("保護", lambda s: s.protection.sheet and code.obj(s.protection)),
-                         ("印刷設定", lambda s: (str(s.print_area), s.print_title_rows, s.print_title_cols, code.obj(s.page_margins), str(s.HeaderFooter.to_tree() is not None and xml(s.HeaderFooter.to_tree())), code.obj(s.print_options),
+                         ("印刷設定", lambda s: (str(s.print_area), s.print_title_rows, s.print_title_cols, code.obj(s.page_margins), s.HeaderFooter.to_tree() is not None and re.sub(r' \w+="(0|False|false)"', "", xml(s.HeaderFooter.to_tree())), [bool(getattr(s.print_options, n)) for n in ("horizontalCentered", "verticalCentered", "gridLines", "headings")],
                                              len(s.row_breaks.brk), len(s.col_breaks.brk), [getattr(s.page_setup, n) for n in ("orientation", "paperSize", "scale", "fitToWidth", "fitToHeight")]))):
             if norm(f(x)) != norm(f(y)):
                 out.append(f"{x.title}: {label}")
