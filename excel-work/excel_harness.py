@@ -1297,14 +1297,8 @@ def lost_under(old: Book, new: Book, gone: dict[Cell, Cell]) -> list[Cell]:
     one = len(set(old.sheets) - set(new.sheets)) == len(set(new.sheets) - set(old.sheets)) == 1
     for s in (x for x in old.sheets if x not in new.sheets):
         mine = [(c, v) for c, v in old.cells.items() if c[0] == s]
-        words = collections.Counter(repr(v) for c, v in mine if c not in old.formulas)
-        same = {}
-        for t in (t for t in new.sheets if t not in old.sheets and t not in back):
-            moved = collections.Counter(repr(v) for c, v in new.cells.items() if c[0] == t and c not in new.formulas) & words      # 行や列がずれても、同じ値がある
-            here = sum(new.cells.get((t, *c[1:])) == v for c, v in mine)
-            if one or here * 2 > len(mine) or sum(moved.values()) * 2 > sum(words.values()):
-                same[t] = here + sum(moved.values())
-        if same:
+        same = {t: sum(new.cells.get((t, *c[1:])) == v for c, v in mine) for t in new.sheets if t not in old.sheets and t not in back}
+        if same and (one or max(same.values()) * 2 > len(mine)):
             back[max(same, key=same.get)] = s
 
     def named(c: Cell) -> Cell:
@@ -1374,8 +1368,9 @@ def lost_marks(old: Book, new: Book) -> list[tuple[str, list[Cell], str]]:
         return c[0], b.cells[c].rpartition("}@")[0]
     out = []
     if len(new.spills) < len(old.spills):
-        spill = {body(old, c) for c in old.spills}      # 式が同じものだけを見る。式を書き換えたなら、変わったセルとして見える
-        if gone := [c for c, v in new.cells.items() if isinstance(v, str) and v.startswith("{=") and c not in new.spills and body(new, c) in spill]:
+        a, b = ({c for c, v in x.cells.items() if isinstance(v, str) and v.startswith("{=")} - x.spills for x in (old, new))
+        spill, plain_array = {body(old, c) for c in old.spills}, {body(old, c) for c in a}
+        if gone := [c for c in b if body(new, c) in spill or c in old.spills and body(new, c) not in plain_array]:
             out.append(("スピルの式が、決まった範囲だけの配列の式になった", gone, KEEP_SPILL))
     if any("PHONETIC(" in f.upper() for f in new.formulas.values()):
         now = {v for v in new.cells.values() if isinstance(v, str)}
