@@ -1312,11 +1312,22 @@ def sheet(rows, *merges):
     # 見出しも変えて、値は消えた。同じ値がほかの場所に入った形も
     (([["計", 5]], "A1:B1"), ([["合計"]], "A1:B1"), ["表!B1"]),
     (([["計", 5]], "A1:B1"), ([["計"], ["別", 5]], "A1:B1"), ["表!B1"]),
+    # 同じ見出しの行が別にあり、そこには隠れた値が無い。別のセルを書き換えた形と、隠れた値を書き換えた形
+    (([["東京", "売上"], ["東京", "原価"], ["福岡", "売上"], [None, "原価"]], "A1:A2", "A3:A4"), ([["東京支店", "売上"], ["東京", "原価"], ["福岡", "売上"], [None, "原価"]], "A1:A2", "A3:A4"), []),
+    (([["小計", 6], ["小計"]], "A1:B1", "A2:B2"), ([["小計", 8], ["小計"]], "A1:B1", "A2:B2"), []),
     # 隠れた式
     (([["計", "=C1*2", 3]], "A1:B1"), ([["計", None, 3]], "A1:B1"), ["表!B1"]),
 ])
 def test_what_counts_as_lost_under_a_merge(tmp_path, old, new, want):
     assert lost(sheet(*old), sheet(*new), tmp_path) == want
+
+
+def test_renamed_sheet_is_not_a_loss_under_a_merge(tmp_path):
+    rows = ["計", 5, 1], ["計2", 6, 2]
+    old, kept, dropped = sheet(rows, "A1:B1", "A2:B2"), sheet(rows, "A1:B1", "A2:B2"), sheet([["計", 5, 1], ["計2", None, 2]], "A1:B1", "A2:B2")
+    kept.active.title = dropped.active.title = "新しい名前"
+    assert lost(old, kept, tmp_path) == []
+    assert lost(old, dropped, tmp_path) == ["表!B2"]
 
 
 @needs_office

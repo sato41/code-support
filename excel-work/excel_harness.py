@@ -1162,8 +1162,21 @@ def left_behind(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Ce
 
 def lost_under(old: Book, new: Book, gone: dict[Cell, Cell]) -> list[Cell]:
     """結合の下に隠れていて、消えた値。書き換えた値、行や列と一緒に移った値、結合を解いて見えるようになった値は入れない。"""
+    if not old.under:
+        return []
+    back = {}      # 名前を変えたシート: 今の名前 → 前の名前（中身の半分より多くが同じもの）
+    for s in (x for x in old.sheets if x not in new.sheets):
+        mine = [(c, v) for c, v in old.cells.items() if c[0] == s]
+        same = {t: sum(new.cells.get((t, *c[1:])) == v for c, v in mine) for t in new.sheets if t not in old.sheets and t not in back}
+        if same and max(same.values()) * 2 > len(mine):
+            back[max(same, key=same.get)] = s
+
+    def named(c: Cell) -> Cell:
+        return back.get(c[0], c[0]), c[1], c[2]
+    now, still = {named(c): v for c, v in new.cells.items()}, {named(c) for c in new.under}
+
     def shape(b: Book, c: Cell) -> tuple:
-        return c[0], pattern(b.formulas[c], c[1], c[2]) if c in b.formulas else repr(b.cells[c])
+        return named(c)[0], pattern(b.formulas[c], c[1], c[2]) if c in b.formulas else repr(b.cells[c])
 
     def fewer(a, b) -> collections.Counter:
         return collections.Counter(shape(old, c) for c in a) - collections.Counter(shape(new, c) for c in b)
@@ -1171,7 +1184,7 @@ def lost_under(old: Book, new: Book, gone: dict[Cell, Cell]) -> list[Cell]:
     doubt = [c for c in old.under if c not in gone and (shape(old, c) in fewer_hidden or shape(old, c) in fewer_all)]
     if not doubt:
         return []
-    hidden, still = set(old.under), set(new.under)
+    hidden = set(old.under)
     lines: dict[tuple, list[Cell]] = collections.defaultdict(list)      # 同じ行と同じ列の、見えている値
     for c in old.cells:
         if c not in hidden and c not in old.formulas:
@@ -1183,12 +1196,14 @@ def lost_under(old: Book, new: Book, gone: dict[Cell, Cell]) -> list[Cell]:
         at = []      # 同じ行（列）の見えている値がそろっている所。行を足したなら、隠れた値もそこにあるはず
         for dr, dc in steps:
             line = lines.get((c[0], None, c[2]) if dc else (c[0], c[1], None), [])
-            if line and all(new.cells.get((x[0], x[1] + dr, x[2] + dc)) == old.cells[x] for x in line):
+            if line and all(now.get((x[0], x[1] + dr, x[2] + dc)) == old.cells[x] for x in line):
                 at.append((c[0], c[1] + dr, c[2] + dc))
+                if at == [c] and c in still:      # 行は元の場所のままで、今も値が隠れている
+                    break
         if at:      # そこに何か入っていれば、残っているか、書き換えただけ
-            bad = not all(d in new.cells for d in at) and (shape(old, c) in fewer_all or all(new.cells.get(d) != old.cells[c] for d in at))
+            bad = not all(d in now for d in at) and (shape(old, c) in fewer_all or all(now.get(d) != old.cells[c] for d in at))
         else:
-            bad = shape(old, c) in fewer_hidden if c not in new.cells else c not in still and shape(old, c) in fewer_all
+            bad = shape(old, c) in fewer_hidden if c not in now else c not in still and shape(old, c) in fewer_all
         if bad:
             out.append(c)
     return out
