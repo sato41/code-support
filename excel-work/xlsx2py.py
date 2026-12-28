@@ -25,13 +25,14 @@ from openpyxl.formula.translate import Translator
 from openpyxl.styles.proxy import StyleProxy
 from openpyxl.utils import get_column_letter as CL
 from openpyxl.utils.exceptions import InvalidFileException
+from openpyxl.worksheet.dimensions import RowDimension
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 from openpyxl.xml.functions import tostring
 
 HEAD = '''"""{name} を作り直すコード（xlsx2py.py が変換した）。Python 3.9 以上と openpyxl だけで動く。
 
 使い方: python {py} [出力先.xlsx]      既定は今いるフォルダの {name}
-シートごとに関数が1つ。put＝値と式、fill＝1つ目の式を下へコピー、style＝書式（番号は STYLES）。
+シートごとに関数が1つ。put＝値と式、fill＝1つ目の式を下へコピー、style＝書式（番号は STYLES）、look＝行や列まるごとの書式。
 """
 import datetime
 import sys
@@ -81,6 +82,15 @@ def style(ws, n, ranges):
         for line in cells if isinstance(cells, tuple) else ((cells,),):
             for c in line:
                 c.font, c.fill, c.border, c.alignment, c.number_format, c.protection = font, fill_, border, alignment, number_format, protection
+
+
+def look(dims, n, keys):
+    """行（"3:5 8"）や列（"B D"）まるごとの書式。値の無いセルの色など。"""
+    for k in keys.split():
+        a, _, b = k.partition(":")
+        for i in range(int(a), int(b or a) + 1) if a.isdigit() else [a]:
+            d = dims[i]
+            d.font, d.fill, d.border, d.alignment, d.number_format, d.protection = STYLES[n]
 
 
 def chart(ws, anchor, xml):
@@ -186,6 +196,21 @@ def attrs(code, target, obj, names):
     return [f"{target}.{n} = {code.obj(getattr(obj, n))}" for n in names if getattr(obj, n, None) != getattr(base, n, None)]
 
 
+LOOK = ("font", "fill", "border", "alignment", "number_format", "protection")
+
+
+def number(code, styles, x):
+    """セル・行・列の書式が、STYLES の何番か。"""
+    if x._style not in styles["seen"]:
+        styles["seen"][x._style] = "(" + ", ".join(code.obj(getattr(x, n)) for n in LOOK) + ")"
+    return styles["ids"].setdefault(styles["seen"][x._style], len(styles["ids"]))
+
+
+def look(code, x):
+    """書式を比べられる形にする。"""
+    return [norm(code.obj(getattr(x, n))).replace(", )", ")") for n in LOOK]
+
+
 def sheet(ws, code, styles, lost):
     L, cells = [], {}
     for (r, c), cell in ws._cells.items():
@@ -238,10 +263,7 @@ def sheet(ws, code, styles, lost):
     by = {}
     for k, cell in cells.items():
         if cell.has_style:
-            key = "(" + ", ".join(code.obj(x) for x in (cell.font, cell.fill, cell.border, cell.alignment)) + f", {cell.number_format!r}, {code.obj(cell.protection)})" \
-                if cell._style not in styles["seen"] else styles["seen"][cell._style]
-            styles["seen"][cell._style] = key
-            by.setdefault(styles["ids"].setdefault(key, len(styles["ids"])), []).append(k)
+            by.setdefault(number(code, styles, cell), []).append(k)
     L += [f"style(ws, {n}, {rects(ks)!r})" for n, ks in sorted(by.items())]
     for (r, c), cell in sorted(cells.items()):
         if cell.hyperlink:
@@ -255,11 +277,19 @@ def sheet(ws, code, styles, lost):
         if d.min and d.max and d.max > d.min:
             L.append(f"{t}.min, {t}.max = {d.min}, {d.max}")
         L += [f"{t}.width = {d.width!r}"] * bool(d.customWidth or d.width != 13) + [f"{t}.hidden = True"] * bool(d.hidden) + [f"{t}.outlineLevel = {d.outlineLevel}"] * bool(d.outlineLevel)
-        if d.has_style:
-            L.append(f"{t}.font, {t}.fill, {t}.number_format = {code.obj(d.font)}, {code.obj(d.fill)}, {d.number_format!r}")
     for k, d in sorted(ws.row_dimensions.items()):
         t = f"ws.row_dimensions[{k}]"
         L += [f"{t}.height = {d.height!r}"] * (d.height is not None) + [f"{t}.hidden = True"] * bool(d.hidden) + [f"{t}.outlineLevel = {d.outlineLevel}"] * bool(d.outlineLevel)
+    for n, dims in (("column", ws.column_dimensions), ("row", ws.row_dimensions)):
+        by = {}
+        for k, d in sorted(dims.items(), key=lambda kv: kv[0] if n == "row" else kv[1].min or 0):
+            if d.has_style:
+                ks = by.setdefault(number(code, styles, d), [])
+                if n == "row" and ks and ks[-1][1] == k - 1:
+                    ks[-1][1] = k
+                else:
+                    ks.append([k, k])
+        L += [f"look(ws.{n}_dimensions, {i}, {' '.join(str(a) if a == b else f'{a}:{b}' for a, b in ks)!r})" for i, ks in sorted(by.items())]
     L += [f"ws.merge_cells({str(m)!r})" for m in sorted(ws.merged_cells.ranges, key=str)]
     for dv in ws.data_validations.dataValidation:
         L.append(f"ws.add_data_validation({code.obj(dv)})")
@@ -391,7 +421,7 @@ def diff(a, b):
             if p is not None and q is not None and not isinstance(p, MergedCell):
                 key = (tuple(p._style), tuple(q._style))
                 if key not in same:
-                    same[key] = all(norm(code.obj(getattr(p, s))).replace(", )", ")") == norm(code.obj(getattr(q, s))).replace(", )", ")") for s in ("font", "fill", "border", "alignment", "number_format", "protection"))
+                    same[key] = look(code, p) == look(code, q)
                 if not same[key]:
                     n.setdefault("書式", []).append(k)
                 if (p.comment and p.comment.text) != (q.comment and q.comment.text) or (p.hyperlink and p.hyperlink.target) != (q.hyperlink and q.hyperlink.target):
@@ -399,8 +429,21 @@ def diff(a, b):
             elif p is not None and q is None and p.has_style:
                 n.setdefault("書式", []).append(k)
         out += [f"{x.title}: {t} {len(ks)} か所（{', '.join(CL(c) + str(r) for r, c in sorted(ks)[:5])}）" for t, ks in n.items()]
-        dims = lambda s: ({k: (d.width, d.hidden, d.min, d.max) for k, d in s.column_dimensions.items()}, {k: (d.height, d.hidden) for k, d in s.row_dimensions.items() if d.height or d.hidden})      # noqa: E731
-        for label, f in (("列幅・行の高さ・非表示", dims), ("結合", lambda s: sorted(map(str, s.merged_cells.ranges))),
+
+        def dims(s):
+            seen = {}
+
+            def of(d):                                                                      # 行や列まるごとの書式。標準の書式と同じなら None
+                if not d.has_style:
+                    return None
+                k = tuple(d._style)
+                if k not in seen:
+                    seen[k] = look(code, d)
+                    seen[k] = None if seen[k] == look(code, RowDimension(s)) else seen[k]
+                return seen[k]
+            rows = {k: (d.height, d.hidden, of(d)) for k, d in s.row_dimensions.items()}
+            return {k: (d.width, d.hidden, d.min, d.max, of(d)) for k, d in s.column_dimensions.items()}, {k: v for k, v in rows.items() if any(v)}
+        for label, f in (("列幅・行の高さ・非表示・列や行まるごとの書式", dims), ("結合", lambda s: sorted(map(str, s.merged_cells.ranges))),
                          ("入力規則", lambda s: [code.obj(d) for d in s.data_validations.dataValidation]),
                          ("条件付き書式", lambda s: [(str(r.sqref), code.obj(q)) for r in s.conditional_formatting for q in r.rules]),
                          ("グラフ", lambda s: [(code.obj(c.anchor), xml(c._write())) for c in s._charts]), ("画像", lambda s: len(s._images)),
@@ -439,7 +482,9 @@ def main(argv):
     lost = convert(src, dst)
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "out.xlsx")
-        run = subprocess.run([sys.executable, "-I", str(dst.resolve()), out], cwd=tmp, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        # -I はユーザー単位で入れた openpyxl（pip install --user）を見ないので、いま使っている場所だけ足す
+        boot = "import runpy, sys; sys.path.append(sys.argv.pop(1)); sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')"
+        run = subprocess.run([sys.executable, "-I", "-c", boot, str(Path(openpyxl.__file__).parents[1]), str(dst.resolve()), out], cwd=tmp, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if run.returncode:
             print(run.stderr[-2000:])
             dst.unlink()                                                                    # いま作ったもの。残すと、やり直しが「既にある」で止まる

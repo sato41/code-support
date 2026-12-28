@@ -1,6 +1,9 @@
 """xlsx2py.py のテスト。変換した .py が動き、同じ中身の Excel を作り直せることを確かめる。"""
+import os
+import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import openpyxl
@@ -64,3 +67,70 @@ def test_output_does_not_stop_on_characters_the_console_lacks(tmp_path):
     wb.save(tmp_path / "book.xlsx")
     r = run(tmp_path, "book.xlsx", PYTHONIOENCODING="cp932")
     assert "計🙂!A1: データテーブル" in r.stdout.decode("utf-8") and b"Traceback" not in r.stderr
+
+
+def test_whole_row_look_is_kept(tmp_path):
+    from openpyxl.styles import Alignment, Border, PatternFill, Side
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    row = wb.active.row_dimensions[4]       # 値の無い行に塗った色
+    row.fill, row.border, row.alignment = PatternFill("solid", fgColor="FFFF00"), Border(bottom=Side("thin")), Alignment(horizontal="center")
+    wb.save(tmp_path / "book.xlsx")
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
+    subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True)
+    got = openpyxl.load_workbook(tmp_path / "again.xlsx").active.row_dimensions[4]
+    assert (got.fill.fgColor.rgb, got.border.bottom.style, got.alignment.horizontal) == ("00FFFF00", "thin", "center")
+
+
+def test_whole_row_and_column_look_is_compared_and_kept_short(tmp_path):
+    """Excel が wrapText="0" と書いた配置を「違い」と言わない。同じ見た目の行が何千あっても、書式の本文は1回だけ。"""
+    from openpyxl.styles import Alignment, PatternFill, Protection
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = 1
+    for r in range(3, 1003):
+        ws.row_dimensions[r].fill, ws.row_dimensions[r].alignment = PatternFill("solid", fgColor="FFFF00"), Alignment(horizontal="center")
+    ws.column_dimensions["C"].protection = Protection(locked=False)
+    ws.column_dimensions["C"].alignment = Alignment(horizontal="right")
+    ws.column_dimensions["C"].width = 20
+    wb.save(tmp_path / "plain.xlsx")
+    with zipfile.ZipFile(tmp_path / "plain.xlsx") as a, zipfile.ZipFile(tmp_path / "book.xlsx", "w") as b:
+        for n in a.namelist():
+            d = a.read(n)
+            b.writestr(n, d.replace(b"<alignment ", b'<alignment wrapText="0" shrinkToFit="0" ') if n == "xl/styles.xml" else d)
+    r = run(tmp_path, "book.xlsx", "make.py")
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8")
+    made = (tmp_path / "make.py").read_text(encoding="utf-8")
+    assert "'3:1002'" in made and made.count("FFFF00") == 1
+    subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True)
+    got = openpyxl.load_workbook(tmp_path / "again.xlsx").active
+    assert (got.row_dimensions[1002].fill.fgColor.rgb, got.row_dimensions[1003].has_style) == ("00FFFF00", False)
+    assert (got.column_dimensions["C"].protection.locked, got.column_dimensions["C"].alignment.horizontal) == (False, "right")
+
+
+def test_diff_reports_a_lost_whole_row_look(tmp_path):
+    sys.path.insert(0, str(TOOL.parent))
+    import xlsx2py
+    from openpyxl.styles import PatternFill
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    wb.save(tmp_path / "b.xlsx")
+    wb.active.row_dimensions[4].fill = PatternFill("solid", fgColor="FFFF00")
+    wb.save(tmp_path / "a.xlsx")
+    assert xlsx2py.diff(tmp_path / "a.xlsx", tmp_path / "b.xlsx") == ["Sheet: 列幅・行の高さ・非表示・列や行まるごとの書式"]
+
+
+def test_works_with_openpyxl_outside_the_standard_place(tmp_path):
+    """pip install --user のように、-I では見えない場所にある openpyxl でも、できた .py を試せる。"""
+    home = Path(openpyxl.__file__).parents[1]
+    (tmp_path / "lib").mkdir()
+    for n in ("openpyxl", "et_xmlfile"):
+        shutil.copytree(home / n, tmp_path / "lib" / n)
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", "v"], cwd=tmp_path, check=True)
+    py = next(p for p in (tmp_path / "v/bin/python", tmp_path / "v/Scripts/python.exe") if p.exists())
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    wb.save(tmp_path / "book.xlsx")
+    r = subprocess.run([str(py), str(TOOL), "book.xlsx", "make.py"], cwd=tmp_path, capture_output=True, env={**os.environ, "PYTHONPATH": str(tmp_path / "lib")})
+    assert r.returncode == 0, (r.stdout + r.stderr).decode("utf-8", "replace")
