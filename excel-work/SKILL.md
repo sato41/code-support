@@ -17,6 +17,8 @@ description: Excel（.xlsx）を作る・直すときの手順と道具。変更
 
 ## 2. 直す（毎回）
 できた `AGENTS.md`（あれば `AGENTS_excel.md`）を読み、その番号の順に進める。
+大きいブックの `brief` は索引だけを出す。関係する所を `brief --id R2 --page 2`・`brief --cell 集計!B2:D9`・`brief --find 言葉` で読む。最後に「―― 終わり」の行が無ければ、途中で切れている。
+
 `brief` → 直す → `impact` → `spec.md` を今の動きに直す → `confirm` → `check` → `save`
 
 ## 3. 終わったと言う前に

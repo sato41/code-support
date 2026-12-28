@@ -131,3 +131,21 @@ def test_changed_text_reaches_the_items_that_depend_on_it(tmp_path, monkeypatch,
     for i in h.read_spec(tmp_path)[1]:
         assert h.main(["confirm", i.id, "説明が合うのを確かめた"]) == 0
     assert below() == set()
+
+
+@pytest.mark.parametrize("seed", range(START, START + 10 * TRIALS))
+def test_every_cell_is_on_some_page(tmp_path, monkeypatch, seed):
+    """小さく分けても、どのセルも、どこかのページに載るか「省いた」と書いてある。"""
+    monkeypatch.chdir(tmp_path)
+    m = rb.Model(seed)
+    m.save("book.xlsx")
+    assert h.main(["init", "book.xlsx"]) == 0
+    p, book, items = h.Project(tmp_path), h.Book(Path("book.xlsx")), h.read_spec(tmp_path)[1]
+    seen = set()
+    for i in items:
+        for page in h.item_pages(p, book, i, 700, h.item_head(book, items, i, h.links(book, items))):
+            assert sum(len(x) + 1 for x in page) <= 700
+            for x in page:
+                for part in re.findall(r"(?:^|、)([A-Z]+\d+(?::[A-Z]+\d+)?)(?=、|: )", x) + re.findall(r"!([A-Z]+\d+:[A-Z]+\d+)\"）$", x):
+                    seen |= set(book.pick([h.parse_ref(part, i.title)]))
+    assert seen == set(book.cells)

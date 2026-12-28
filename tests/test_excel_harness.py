@@ -183,15 +183,83 @@ def test_tampered_history_is_refused(proj, capsys):
     assert "保存したときと違う" in capsys.readouterr().err
 
 
-def test_brief_has_rules_formulas_and_says_when_cut(proj, capsys):
+def test_brief_has_rules_and_formulas_of_a_small_book_in_one_piece(proj, capsys):
     spec("- （本人に直されたこと・守る約束を1行ずつ）", "- 小計は整数")
+    h.main(["confirm", "R3", "変わっていない"])
     capsys.readouterr()
-    h.main(["brief", "倍率を変える", "--id", "R2"])
+    h.main(["brief", "倍率を変える"])
     out = capsys.readouterr().out
-    assert "倍率を変える" in out and "小計は整数" in out and "R3 まとめ" in out
-    assert "集計!B2:B6: =入力!B2*入力!C2（同じ形の式 5セル" in out and "載っていない" not in out
-    h.main(["brief", "x", "--max", "10"])
-    assert "載っていない部分を推測で直さない" in capsys.readouterr().out
+    assert "倍率を変える" in out and "小計は整数" in out and "=SUM(B2:B6)" in out and "AI への決まり" in out
+    assert out.rstrip().splitlines()[-1].startswith("―― 終わり（1/1 ページ）")
+    h.main(["brief", "--id", "R2"])
+    out = capsys.readouterr().out
+    assert "=SUM(B2:B6)" in out and "もとにしている項目: R1 入力" in out and "結果が変わりうる項目: R3 まとめ" in out
+
+
+def big(rows=400):
+    wb = openpyxl.load_workbook("book.xlsx")
+    ws = wb["集計"]
+    for r in range(10, 10 + rows):
+        ws.cell(r, 1, f"行{r}")
+        ws.cell(r, 3, f"=B{r}*{r}+入力!B2")
+    ws["E5"] = "手数料"
+    for r in range(50, 90):
+        wb["入力"].cell(r, 1, r)
+    wb.save("book.xlsx")
+
+
+def test_brief_of_a_big_book_is_an_index_and_pages_lose_nothing(proj, capsys):
+    big()
+    capsys.readouterr()
+    h.main(["brief", "手数料を足す", "--max", "3000"])
+    out = capsys.readouterr().out
+    assert len(out) <= 3000 and "R2 集計" in out and "「手数料」 1 か所: 集計!E5（R2）" in out and "AGENTS.md を読み" in out
+    total = int(re.search(r"R2 集計｜.*｜(\d+) ページ", out)[1])
+    got = ""
+    for n in range(1, total + 1):
+        assert h.main(["brief", "--id", "R2", "--page", str(n), "--max", "3000"]) == 0
+        page = capsys.readouterr().out
+        assert len(page) <= 3000 and f"―― 終わり（{n}/{total} ページ）" in page
+        got += page
+    assert all(f"=B{r}*{r}+入力!B2" in got for r in range(10, 410))
+    assert h.main(["brief", "--id", "R2", "--page", str(total + 1), "--max", "3000"]) == 1
+
+
+def test_brief_says_what_it_left_out_and_cell_shows_it(proj, capsys):
+    big()
+    capsys.readouterr()
+    h.main(["brief", "--id", "R1"])
+    out = capsys.readouterr().out
+    assert '（53〜88 行の値 36 行は省いた。見るときは brief --cell "入力!A53:A88"）' in out
+    h.main(["brief", "--cell", "入力!A53:A88"])
+    assert "入力!A70: 70" in capsys.readouterr().out
+    h.main(["brief", "--cell", "集計!B8"])
+    out = capsys.readouterr().out
+    assert "見ている先: 集計!B2:B6" in out and "使っている式 1 個: まとめ!B1" in out
+    h.main(["brief", "--find", "手数料", "SUM("])
+    out = capsys.readouterr().out
+    assert "R2 集計!E5: 手数料" in out and "R2 集計!B8: =SUM(B2:B6)" in out
+
+
+def test_very_long_formula_is_not_shortened(proj, capsys):
+    edit(まとめ_D1="=" + "+".join(f"入力!B{r}" for r in range(2, 700)))
+    capsys.readouterr()
+    text = ""
+    for n in range(1, 6):
+        if h.main(["brief", "--id", "R3", "--page", str(n), "--max", "2000"]) == 0:
+            page = capsys.readouterr().out
+            assert len(page) <= 2000
+            text += "".join(x.replace("（続き）", "") for x in page.splitlines()[1:-1] if not x.startswith("[シート"))
+    assert "入力!B350+入力!B351" in text and "入力!B699" in text
+
+
+def test_brief_files_replace_only_their_own_old_files(proj, capsys):
+    Path("brief").mkdir()
+    Path("brief/メモ.md").write_text("自分のメモ", encoding="utf-8")
+    Path("brief/R9_1.md").write_text("古い", encoding="utf-8")
+    assert h.main(["brief", "手数料を足す", "--files"]) == 0
+    assert {x.name for x in Path("brief").iterdir()} == {"メモ.md", "00_index.md", "01_rules.md", "R1_1.md", "R2_1.md", "R3_1.md"}
+    assert h.main(["save", "x", "--wip"]) == 0 and not list(Path("history").glob("*R1_1*"))
 
 
 PY = "import sys; sys.path.insert(0, {d!r})\nimport test_excel_harness as t\nt.make(sys.argv[1], {f!r})\n"
@@ -790,7 +858,7 @@ def test_sheet_named_like_a_cell_keeps_the_same_pattern(tmp_path, monkeypatch, c
     begin({**cells, "計!A5": "='Q1'!A5*3"}, "確認: なし（形だけを見る）")
     capsys.readouterr()
     h.main(["brief", "x"])
-    assert "計!A1:A4: ='Q1'!A1*2（同じ形の式 4セル" in capsys.readouterr().out
+    assert "[シート 計]\nA1:A4、A6:A8: ='Q1'!A1*2（同じ形の式 7セル。左上の式を示す）\nA5: ='Q1'!A5*3" in capsys.readouterr().out
     h.main(["check"])
     assert "上下と違う式か、式の列に直接入れた数値: 計!A5" in capsys.readouterr().out
 
