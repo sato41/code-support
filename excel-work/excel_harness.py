@@ -339,7 +339,7 @@ class Book:
         return self._refs(f, cell[0], cell[1] if "[" in f else 0, 0, sure)
 
     def _table_ref(self, text: str, row: int) -> Box | str:
-        """「表1[金額]」「表1[[#This Row],[単価]]」を範囲にする。読めなければ理由。"""
+        """「表1[小計]」「表1[[#This Row],[基準値]]」を範囲にする。読めなければ理由。"""
         name, _, inner = text.partition("[")
         if name.lower() not in self.tables:
             return f"追えない（別のブックか、無い表）: {text}"
@@ -701,7 +701,7 @@ TEST = re.compile(r"((?:'(?:[^']|'')*'|[^'<>=])+?)\s*(<=|>=|<>|=|<|>)\s*(.+?)(?:
 
 
 def read_test(text: str) -> tuple[Box, str, str, str | None] | None:
-    """「損益!B5 = 120 ± 0.01」を (左のセル, 記号, 右, 幅) にする。読めなければ None。"""
+    """「集計!B5 = 120 ± 0.01」を (左のセル, 記号, 右, 幅) にする。読めなければ None。"""
     m = TEST.fullmatch(text if re.search("[<>=]", text) else text.replace("＝", "=", 1))
     left = parse_ref(m[1], None) if m else None
     return (left, m[2], m[3].strip(), m[4]) if left and left[0] and left[1:3] == left[3:5] else None
@@ -1131,9 +1131,9 @@ def comparable(v):
 
 
 def run_test(text: str, vals: dict[Cell, object], book: Book) -> str | None:
-    """「損益!B5 = 120 ± 0.01」。合えば None、違えば理由。読めないものを「違う」とみなすと「<>」が必ず合格になるので、読めなければ NG。"""
+    """「集計!B5 = 120 ± 0.01」。合えば None、違えば理由。読めないものを「違う」とみなすと「<>」が必ず合格になるので、読めなければ NG。"""
     if not (got := read_test(text)):
-        return "書き方が違う（例: 損益!B5 = 120 ± 0.01）"
+        return "書き方が違う（例: 集計!B5 = 120 ± 0.01）"
     left, sign, side, width = got
     if left[0] not in book.sheets:
         return f"シート {left[0]} が無い"
@@ -1191,7 +1191,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         if n > 1:
             ng.append(f"{i} が {SPEC} に {n} 回ある")
     for i in items:
-        ng += [f"{i.id}: 範囲を読み取れない「{b}」（例: 損益!B2:B10、'シート 1'!*）" for b in i.bad]
+        ng += [f"{i.id}: 範囲を読み取れない「{b}」（例: 集計!B2:B10、'シート 1'!*）" for b in i.bad]
         if not i.boxes and not i.bad:
             ng.append(f"{i.id}: 「- 範囲:」が無い")
         for b in i.boxes + i.inputs + i.errors_ok:
@@ -1447,7 +1447,7 @@ def init(root: Path, name: str, py: str | None) -> int:
                 ref = "'" + s.replace("'", "''") + "'!*" if re.search(r"[\s,、'!()<>=-]", s) else f"{s}!*"
                 rows += [f"## R{n} {s}", f"- 範囲: {ref}", "- 内容: （このシートが何を計算し、誰がどう使うか）\n"]
             rows += ["<!-- 書き方: 範囲＝この項目が受け持つセル（シート!* でシート全体）。入力＝値が日々変わってよいセル（変わっても見直しを求めない）。エラー可＝#N/A などが出てよいセル。マクロ＝vba_名前.txt。",
-                     "     確認＝答えの分かっている値（例「- 確認: 損益!B5 = 120 ± 0.01」）。1つのシートを複数の項目に分けてよい。 -->\n"]
+                     "     確認＝答えの分かっている値（例「- 確認: 集計!B5 = 120 ± 0.01」）。1つのシートを複数の項目に分けてよい。 -->\n"]
             (root / SPEC).write_text("\n".join(rows), encoding="utf-8")
         how = HOW_PY.format(book=name) if py else HOW_XLSX
         (root / guide).write_text(AGENTS.format(me=Path(__file__).name, spec=SPEC, how=how, book=name, intake=(IN_PY if py else IN_XLSX).format(book=name)), encoding="utf-8")
