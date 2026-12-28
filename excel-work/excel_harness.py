@@ -9,6 +9,7 @@ git は要らない。1つのフォルダで1つのブックを扱い、その�
   python excel_harness.py brief "頼みたいこと"       AI に渡す材料。小さいブックは全部、大きいブックは索引
   python excel_harness.py brief --id R2 [--page 2] | --cell 集計!B2:D9 | --find 言葉   索引から、要る所だけを読む
   python excel_harness.py brief "頼みたいこと" --files   brief フォルダに、索引と項目ごとのファイルを書く
+  python excel_harness.py fix                     openpyxl が保存のときに「None」へ変えたグラフの空の文字を戻す
   python excel_harness.py impact                  最後に合格した版から変わったセルと、式をたどった影響先・見直す設計項目
   python excel_harness.py confirm R2 "何を確かめたか"  設計項目と今の中身が合っていると記録する
   python excel_harness.py check                   点検（NG・未検証・注意）
@@ -28,6 +29,7 @@ import functools
 import getpass
 import gzip
 import hashlib
+import html
 import json
 import math
 import os
@@ -110,7 +112,8 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
 - LibreOffice 24.2 が計算できない関数は使わない: XLOOKUP・XMATCH・FILTER・SORT・UNIQUE・SEQUENCE・LET・LAMBDA・TEXTSPLIT・VSTACK など。
   代わりに INDEX+MATCH・SUMIFS・COUNTIFS・SUMPRODUCT・AGGREGATE や、途中の計算を置く列を使う。
 - 行や列を足す・抜くときは、まず表の外か空いた行で済まないかを考える。openpyxl の insert_rows・delete_rows は、式の参照・結合・条件付き書式・
-  入力規則・グラフの位置を直さない。使うなら全部を自分で直し、ほかのシートの式と、説明文の中のセル番地も brief --find で探して直す。
+  入力規則・グラフの位置を直さない。使うなら全部を自分で直し、ほかのシートの式と、説明文の中のセル番地も `brief --find H14` で探して直す。
+  結合・条件付き書式・グラフの場所は `brief --cell` の最後に出る。横に別の表が並んでいるときは、行全体でなく、その表の列だけを移す。
 - NG を消すために「確認」の値・設計書・点検を緩めない。直せないときは、そのまま本人に伝える。
 - 入力の値が変わって「確認」が合わなくなったときだけは、「確認」を新しい値に書き換えてよい。ブックの計算結果を写さず、新しい入力から
   自分で計算し直し、計算の過程を confirm に書く。式も変えたときは、先に元の式のまま、新しい入力で合うことを確かめる。
@@ -133,7 +136,7 @@ IN_XLSX = "済んだら impact で本人の変更を見て、confirm・check・s
 IN_PY = "済んだら impact が止まって本人の変更を出すので、それを .py に移し、{book} を別の場所へ移してから impact をやり直す。"
 KEEP_UNDER = ("openpyxl の普通の読み書きと merge_cells で消える。直すコードの先頭に `import {stem}` と書き、結合し直すときは merge_cells でなく "
               "ws.merged_cells.add('A1:B1') を使うと残る")
-HOW_XLSX = "Excel を直す。openpyxl で開いて保存すると、図形・ピボット・一部の入力規則などが落ちることがある（check が見つける）。\n   結合したセルの下に隠れた値は、" + KEEP_UNDER + "。"
+HOW_XLSX = "Excel を直す。openpyxl で開いて保存すると、図形・ピボット・一部の入力規則などが落ちることがある（check が見つける）。グラフがあれば、保存した後に必ず python " + Path(__file__).name + " fix を動かす。\n   結合したセルの下に隠れた値は、" + KEEP_UNDER + "。"
 HOW_PY = "正本の .py だけを直す。{book} は .py から作り直されるので直接直さない。"
 
 
@@ -323,6 +326,16 @@ class Book:
             raise Stop(f"{path.name} を開けない: {e}") from e
         self.sheets = wb.sheetnames
         self.hidden = [ws.title for ws in wb._sheets if ws.sheet_state != "visible"]
+        self.layout: list[tuple[Box, str]] = []      # 結合・条件付き書式・グラフの場所
+        for ws in wb.worksheets:
+            self.layout += [(b, f"結合 {r}") for r in ws.merged_cells.ranges if (b := parse_ref(str(r), ws.title))]
+            for cf in ws.conditional_formatting:
+                self.layout += [(b, f"条件付き書式 {r}（{len(cf.rules)} 件）") for r in str(cf.sqref).split() if (b := parse_ref(r, ws.title))]
+            for ch in ws._charts:
+                m, n = getattr(ch.anchor, "_from", None), getattr(ch.anchor, "to", None)
+                if m:
+                    b = (ws.title, m.row + 1, m.col + 1, (n or m).row + 1, (n or m).col + 1)
+                    self.layout.append((b, f"グラフ {box_text(b).rpartition('!')[2]}"))
         self.iterate = bool(wb.calculation and wb.calculation.iterate)      # 反復計算（循環をわざと使う設定）
         self.cells: dict[Cell, object] = {}
         self.formats: dict[Cell, str] = {}
@@ -676,6 +689,44 @@ def parts(path: Path) -> collections.Counter:
     return out
 
 
+CHART = re.compile(r"xl/(?:charts/chart|drawings/drawing)[^/]*\.xml")
+NONE_TEXT = re.compile(rb"<((?:\w+:)?t)((?: [^>]*)?)>None</(?:\w+:)?t>")
+
+
+def chart_texts(path: Path) -> collections.Counter:
+    """グラフと図形の中の、文字と参照。空の文字は "" として数える。"""
+    out: collections.Counter = collections.Counter()
+    with zipfile.ZipFile(path) as z:
+        for n in z.namelist():
+            if CHART.fullmatch(n):
+                data = z.read(n)
+                for kind, t in re.findall(rb"<(?:\w+:)?(t|f)(?: [^>/]*)?>([^<]*)</", data):
+                    text = html.unescape(t.decode("utf-8", "replace"))
+                    out["参照 " + canonical("=" + text)[1:] if kind == b"f" and text else text] += 1
+                out[""] += len(re.findall(rb"<(?:\w+:)?t(?: [^>]*)?/>", data))
+    return out
+
+
+def none_added(old: Path, new: Path) -> int:
+    """openpyxl が、グラフの空の文字を None に変えた数。"""
+    a, b = chart_texts(old), chart_texts(new)
+    return max(0, min(b["None"] - a["None"], a[""] - b[""]))
+
+
+def fix_none(path: Path) -> int:
+    """グラフの中の None を空の文字に戻す。ほかの部品は1文字も変えない。"""
+    tmp, count = path.with_name(path.name + ".tmp"), 0
+    with zipfile.ZipFile(path) as a, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as b:
+        for i in a.infolist():
+            data = a.read(i)
+            if CHART.fullmatch(i.filename):
+                data, n = NONE_TEXT.subn(lambda m: b"<" + m[1] + m[2] + b"></" + m[1] + b">", data)
+                count += n
+            b.writestr(i, data)
+    tmp.replace(path)
+    return count
+
+
 # ---- 設計書 -----------------------------------------------------------------
 class Item:
     def __init__(self, id_: str, title: str):
@@ -818,6 +869,8 @@ class Project:
         self.book_path = root / self.state["book"]
         self.source = root / self.state["py"] if self.state.get("py") else None
         self._before: tuple | None = None
+        self.moved: dict[Cell, tuple] | None = None      # 前の版と結果が違う式
+        self.still = 0      # 移っただけで結果は同じ式の数
         self.vals: dict[Cell, object] | None = None      # check が計算した結果
 
     def write_state(self) -> None:
@@ -1257,6 +1310,33 @@ def label(book: Book, c: Cell) -> str:
     return ""
 
 
+def moved_results(p: Project, book: Book, vals: dict[Cell, object]) -> dict[Cell, tuple]:
+    """前の版と結果が違う式 → (前, 今)。"""
+    if p.moved is not None:
+        return p.moved
+    old, before = p.base_book, None
+    if not any(VOLATILE.search(f) for f in book.formulas.values()) and old.fingerprint() == book.fingerprint():
+        p.moved = {}
+        return p.moved
+    before = p.before()[0]
+    if before is None:
+        return {}
+    blind = unknown_to_office(book) | unknown_to_office(old)
+    gone = moves(old, book, changes(old, book))
+    back, still = {d: c for c, d in gone.items()}, 0
+    moved: dict[Cell, tuple] = {}
+    for c in sorted((book.formulas.keys() | old.formulas.keys()) - blind):
+        a, b = before[c] if c in before else plain_result(old.cells.get(c)), plain_result(vals.get(c))
+        same_number = isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a - b) <= 1e-9 * max(1, abs(a), abs(b))
+        if a != b and not same_number:
+            if c in back and before.get(back[c]) == b or c in gone and c not in book.formulas:      # 移っただけで、結果は同じ
+                still += c in back
+                continue
+            moved[c] = (a, b)
+    p.moved, p.still = moved, still
+    return moved
+
+
 def result_changes(p: Project, book: Book, items: list[Item], vals: dict[Cell, object]) -> tuple[list[str], list[str]]:
     """前の合格版と比べて結果が変わった式。(画面と LOG に出す行, 全部の行)"""
     old = p.base_book
@@ -1266,18 +1346,8 @@ def result_changes(p: Project, book: Book, items: list[Item], vals: dict[Cell, o
     before, how = p.before()
     if before is None:
         return [f"結果が変わった数字: {since}と比べられない（前の版の{how}）"], []
-    blind = unknown_to_office(book) | unknown_to_office(old)
-    gone = moves(old, book, changes(old, book))
-    back, still = {d: c for c, d in gone.items()}, 0
-    moved = {}
-    for c in sorted((book.formulas.keys() | old.formulas.keys()) - blind):
-        a, b = before[c] if c in before else plain_result(old.cells.get(c)), plain_result(vals.get(c))
-        same_number = isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a - b) <= 1e-9 * max(1, abs(a), abs(b))
-        if a != b and not same_number:
-            if c in back and before.get(back[c]) == b or c in gone and c not in book.formulas:      # 移っただけで、結果は同じ
-                still += c in back
-                continue
-            moved[c] = (a, b)
+    moved = moved_results(p, book, vals)
+    still = p.still
     if not moved:
         return [f"結果が変わった数字: なし（式や値は変わったが、計算結果は{since}と同じ）" + (f"。場所が移っただけで結果は同じ式が {still} 個" if still else "")], []
 
@@ -1451,6 +1521,22 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             un.append(f"{i.id} {i.title}: 式は同じだが、もとになる値か式が変わった。「確認」では確かめられない式があるので、数字を見て confirm する")
     if below := below_changed_text(p, items, book):
         warn.append(f"もとになる項目の文章が変わった: {'、'.join(f'{i.id} {i.title}' for i in below)}。説明や決まりが今も合うかを見て confirm する")
+    # 前の版にあった「確認」が消えたら止める（消せば点検を通せてしまう）
+    try:
+        spec = p.base().with_name(p.base().name[:5] + SPEC).read_text(encoding="utf-8")
+    except OSError:
+        spec = ""
+    now = {t for i in items for t in i.tests}
+    for part in re.split(r"^##\s+", spec, flags=re.M)[1:]:
+        gone_tests = [t.strip() for t in re.findall(r"^-\s*確認\s*[:：]\s*(.+)$", re.sub(r"<!--.*?-->", "", part, flags=re.S), re.M) if not t.startswith("なし") and t.strip() not in now]
+        id_ = part.split()[0]
+        item = next((i for i in items if i.id == id_), None)
+        if gone_tests and (item is None or not any(not t.startswith("なし") for t in item.tests)):
+            text = f"{id_}: 前の版にあった「確認」が無くなり、答えの分かっている値が1つも無い（{short(gone_tests[0], 60)}）"
+            if removed_ok:
+                warn.append(f"{text}（わざと: {removed_ok}）")
+            else:
+                ng.append(f"{text}。戻すか、計算し直した値を書く")
     # 式
     odd: dict[str, list[Cell]] = collections.defaultdict(list)
     strange: dict[str, list[Cell]] = collections.defaultdict(list)
@@ -1516,6 +1602,13 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         steps = collections.Counter((c[0], d[1] - c[1], d[2] - c[2]) for c, d in gone.items())
         warn.append("場所が移っただけのセル: " + "、".join(f"{s} {n} 個（{f'{abs(r)} 行{chr(19979) if r > 0 else chr(19978)}' if r else f'{abs(k)} 列{chr(21491) if k > 0 else chr(24038)}'}へ）"
                                               for (s, r, k), n in steps.most_common(4)))
+    bad_text = none_added(p.base(), p.book_path)
+    if bad_text:
+        ng.append(f"グラフの空の文字 {bad_text} か所が「None」に変わった（openpyxl で保存すると起きる）。python {Path(__file__).name} fix で直す")
+    texts = [chart_texts(x) for x in (p.base(), p.book_path)]
+    less, more = [(texts[k] - texts[1 - k]) for k in (0, 1)]
+    if not bad_text and (less or more):
+        warn.append("グラフ・図形の文字か参照が変わった: " + "、".join([f"無くなった「{short(t, 40)}」" for t in list(less)[:4]] + [f"増えた「{short(t, 40)}」" for t in list(more)[:4]]))
     if behind := left_behind(old, book, ch, gone):
         text = f"中身が移ったのに、元の場所を見たままの式 {len(behind)} 個: " + "、".join(f"{a1(c)}（{a1(x)} は {a1(gone[x])} へ移った）" for c, x in sorted(behind.items())[:4])
         if removed_ok:
@@ -1566,7 +1659,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     if files:
         warn.append(f"マクロ {len(files)} 本はここでは実行していない。動くかどうかは本人が Excel で確かめる")
     # 計算結果
-    tests = [(i, t) for i in items for t in i.tests if not t.startswith("なし")]
+    tests, vals = [(i, t) for i in items for t in i.tests if not t.startswith("なし")], None
     if book.formulas or tests:
         vals, how = values(p.book_path, book)
         p.vals = vals
@@ -1604,15 +1697,31 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
                           f"出てよい場所なら {SPEC} に「- エラー可: 範囲」を書く")
             if fine:
                 warn.append(f"「エラー可」の範囲のエラー値 {len(fine)} 個")
+    lost_names = {k for k in old.names.keys() | book.names.keys() if old.names.get(k) != book.names.get(k)}
+    lost_rules = {k for k in old.rules.keys() | book.rules.keys() if old.rules.get(k) != book.rules.get(k)}
+    shifted = set(moved_results(p, book, vals)) if vals is not None else set()
+    still, plain_no = [], []
     for i in items:
-        if any(inside(c, b) for c in book.formulas for b in i.boxes):
-            if i.tests and not all(t.startswith("なし") for t in i.tests) and not any(
-                    c in book.formulas and any(inside(c, b) for b in i.boxes) for c in test_cells(i)):
-                un.append(f"{i.id} {i.title}: 「確認」が、この項目の式を確かめていない（範囲の中の、式のセルを書く）")
-            elif not i.tests or any(not re.match(r"なし\s*[（(].*\S.*[）)]", t) for t in i.tests if t.startswith("なし")):
-                un.append(f"{i.id} {i.title}: 答えの分かっている値が無い（「- 確認: シート!セル = 値」を書く。確かめようが無ければ「- 確認: なし（理由）」）")
-            elif all(t.startswith("なし") for t in i.tests):
-                warn.append(f"{i.id} {i.title}: 計算の正しさは確かめていない（確認: {i.tests[0]}）")
+        if not any(inside(c, b) for c in book.formulas for b in i.boxes):
+            continue
+        no = [t for t in i.tests if t.startswith("なし")]
+        # もとからあるブックで、式も値も結果も前の版のままの項目には、答えを求めない（求めると、見ていない所に「なし」と書かせてしまう）
+        touched = (p.source is not None or vals is None or any(inside(c, b) for c in [*ch, *shifted] for b in i.boxes)
+                   or any(lost_names & o[1].keys() or lost_rules & o[2].keys() for o in (item_owns(i, old), item_owns(i, book))))
+        if i.tests and len(no) < len(i.tests) and not any(c in book.formulas and any(inside(c, b) for b in i.boxes) for c in test_cells(i)):
+            un.append(f"{i.id} {i.title}: 「確認」が、この項目の式を確かめていない（範囲の中の、式のセルを書く）")
+        elif no and any(not re.match(r"なし\s*[（(].*\S.*[）)]", t) for t in no):
+            un.append(f"{i.id} {i.title}: 答えの分かっている値が無い（「確認: なし」には理由を書く。例「- 確認: なし（理由）」）")
+        elif not i.tests and touched:
+            un.append(f"{i.id} {i.title}: 答えの分かっている値が無い（「- 確認: シート!セル = 値」を書く。確かめようが無ければ「- 確認: なし（理由）」）")
+        elif not i.tests:
+            still.append(i)
+        elif len(no) == len(i.tests):
+            plain_no.append(i)
+    if still:
+        warn.append(f"前の版から変わっていない項目 {len(still)} 個は、計算の正しさを確かめていない: {'、'.join(i.id for i in still)}")
+    if plain_no:
+        warn.append(f"「確認: なし」の項目 {len(plain_no)} 個は、計算の正しさを確かめていない: " + "、".join(f"{i.id} {i.title}" for i in plain_no))
     return ng, un, warn
 
 
@@ -1767,7 +1876,15 @@ def links(book: Book, items: list[Item]) -> dict[str, set[str]]:
 def search(book: Book, items: list[Item], words: list[str], formulas: bool = False) -> dict[str, list[Cell]]:
     """言葉 → その言葉がある見出しなど（formulas のときは式の中も）。"""
     texts = [(c, str(v).lower()) for c, v in book.cells.items() if isinstance(v, str) and (formulas or c not in book.formulas)]
-    return {w: sorted(c for c, t in texts if w.lower() in t) for w in words}
+    out = {}
+    for w in words:
+        m = re.fullmatch(r"([A-Za-z]{1,3})(\d+)", w)
+        if m:      # セル番地: H1 で H10 や AH1 に当たらないようにし、$H$1 には当てる
+            rx = re.compile(rf"(?<![A-Za-z0-9$])\$?{m[1]}\$?{m[2]}(?!\d)", re.I)
+            out[w] = sorted(c for c, t in texts if rx.search(t))
+        else:
+            out[w] = sorted(c for c, t in texts if w.lower() in t)
+    return out
 
 
 def owner(items: list[Item], c: Cell) -> str:
@@ -1820,6 +1937,12 @@ def cell_brief(p: Project, book: Book, items: list[Item], refs: list[str], page:
         by = sorted({u for b, us in users.items() if inside(c, b) for u in us}) if len(rows) < 2000 else []
         if by:
             rows.append(f"  使っている式 {len(by)} 個: " + "、".join(a1(u) for u in by[:8]) + (" ほか" if len(by) > 8 else ""))
+    if not known and any(c in book.formulas for c in book.pick(boxes)):
+        rows.append("（計算結果はまだ無い。check を1回動かすと、ここに出る）")
+    near_by = list(dict.fromkeys(t for b, t in book.layout if any(overlap(b, x) for x in boxes)))
+    near_by += [f"入力規則 {k[1]}: {v}" for k, v in book.rules.items() if any(overlap(x, y) for x in book.rule_boxes(k) for y in boxes)]
+    if near_by:
+        rows += ["この範囲にかかっている配置（行や列を足す・移すときは、これも移す）:", *(f"  {t}" for t in near_by)]
     got = pages(rows or ["（空）"], limit)
     if not 1 <= page <= len(got):
         raise Stop(f"{len(got)} ページまで")
@@ -2015,6 +2138,19 @@ def command(a: argparse.Namespace) -> int:
         for v in reversed(p.state["versions"]):
             print(f"{v['n']:>4}  {v['time']}  {v['who']}  {v['kind']}{' ' if v['kind'] else ''}{v['message']}")
         return 0
+    if a.cmd == "fix":
+        if p.source:
+            raise Stop(f"{p.state['book']} は {p.source.name} から作るので、{p.source.name} の先頭（import の後）に次の2行を足す:\n"
+                       "from openpyxl.descriptors.nested import NestedText\n"
+                       "NestedText.from_tree = lambda self, node: node.text or (\"\" if self.expected_type is str else None)")
+        if chart_texts(p.base())["None"]:
+            raise Stop("もとのグラフにも None という文字があるので、自動では直せない")
+        if not none_added(p.base(), p.book_path):
+            print("直す所は無い")
+            return 0
+        kept = p.keep([p.state["book"]])
+        print(f"グラフの「None」{fix_none(p.book_path)} か所を空の文字に戻した（前のブックの控え: {kept}）")
+        return 0
     if a.cmd == "diff":
         olds = Book(p.book_at(a.old))
         new = p.build() if a.new is None else Book(p.book_at(a.new))
@@ -2077,7 +2213,12 @@ def command(a: argparse.Namespace) -> int:
             print("\n".join(result_changes(p, book, items, p.vals)[0]))
         return code
     ch, dep, must, maybe, named = impact(p, book, items)
-    lines = [f"変わったセル {len(ch)}・影響を受ける式 {len(dep)}", *named, *show_changes(ch, 30 if a.cmd == "impact" else 20)]
+    gone = moves(p.base_book, book, ch)
+    left = {c: v for c, v in ch.items() if not ((c in gone and (c not in book.cells or c in gone.values())) or (c in gone.values() and c not in p.base_book.cells))}
+    lines = [f"変わったセル {len(ch)}・影響を受ける式 {len(dep)}", *named]
+    if gone:
+        lines.append(f"うち、行や列がずれて場所が移っただけのセル {len(gone)} 個（下には載せない）: " + "、".join(f"{a1(c)} → {a1(d)}" for c, d in sorted(gone.items())[:4]) + (" ほか" if len(gone) > 4 else ""))
+    lines += show_changes(left, 30 if a.cmd == "impact" else 20)
     if a.cmd == "impact":
         print("\n".join(lines))
         if dep:
@@ -2148,6 +2289,7 @@ def main(argv: list[str] | None = None) -> int:
     add("brief", (["ask"], {"nargs": "?", "default": "（書いていない）"}), (["--id"], {"nargs": "+"}), (["--page"], {"type": int, "default": 1}), (["--cell"], {"nargs": "+"}),
         (["--find"], {"nargs": "+"}), (["--files"], {"action": "store_true"}), (["--max"], {"type": int, "default": PAGE}))
     add("impact")
+    add("fix")
     add("confirm", (["words"], {"nargs": "+"}))
     add("check", (["--removed-ok"], {"metavar": "理由"}))
     add("save", (["message"], {}), (["--wip"], {"action": "store_true"}), (["--removed-ok"], {"metavar": "理由"}))

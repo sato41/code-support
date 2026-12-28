@@ -70,11 +70,19 @@ def ids(out, title):
 
 
 def test_without_expected_value_is_not_a_pass(tmp_path, monkeypatch, capsys):
+    """触った項目には答えを求める。触っていない項目には求めず、確かめていないとだけ知らせる。"""
     monkeypatch.chdir(tmp_path)
     make()
     h.main(["init", "book.xlsx"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 0
+    assert "前の版から変わっていない項目 2 個は、計算の正しさを確かめていない: R2、R3" in capsys.readouterr().out
+    edit(まとめ_B2="=1+2")
+    h.main(["confirm", "R3", "式を足した"])
+    capsys.readouterr()
     assert h.main(["check"]) == 2
-    assert "未検証" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "未検証  R3 まとめ: 答えの分かっている値が無い" in out and "未検証  R2" not in out
 
 
 def test_uncalculated_book_is_not_a_pass(proj, monkeypatch, capsys):
@@ -346,6 +354,7 @@ def test_error_values_block_unless_allowed(proj, capsys):
 
 @needs_office
 def test_item_without_expected_value_is_named(proj, capsys):
+    edit(まとめ_B2="=1+2")
     spec("- 確認: まとめ!B1 = 605 ± 0.001", "")
     h.main(["confirm", "R3", "確認の値を消した"])
     assert h.main(["check"]) == 2
@@ -353,7 +362,23 @@ def test_item_without_expected_value_is_named(proj, capsys):
     spec("- 範囲: まとめ!*", "- 範囲: まとめ!*\n- 確認: なし（端末の値しか無い）")
     h.main(["confirm", "R3", "確かめようが無い"])
     assert h.main(["check"]) == 0
-    assert "確かめていない（確認: なし（端末の値しか無い））" in capsys.readouterr().out
+    assert "「確認: なし」の項目 1 個は、計算の正しさを確かめていない: R3 まとめ" in capsys.readouterr().out
+
+
+@needs_office
+def test_deleting_the_expected_value_does_not_open_the_gate(proj, capsys):
+    assert h.main(["save", "出発点"]) == 0
+    for new in ("", "- 確認: なし（合わないので外した）"):
+        text = Path("spec.md").read_text(encoding="utf-8")
+        spec("- 確認: まとめ!B1 = 605 ± 0.001", new)
+        h.main(["confirm", "R3", "確認の行を外した"])
+        capsys.readouterr()
+        assert h.main(["check"]) == 1
+        assert "R3: 前の版にあった「確認」が無くなり" in capsys.readouterr().out
+        Path("spec.md").write_text(text, encoding="utf-8")
+    spec("まとめ!B1 = 605 ± 0.001", "まとめ!B1 = 605")      # 書き方を変えただけなら止めない
+    h.main(["confirm", "R3", "幅を外しても合う"])
+    assert h.main(["check"]) == 0
 
 
 def test_pass_without_libreoffice_when_excel_saved_results(proj, monkeypatch, capsys):
@@ -1497,3 +1522,55 @@ def test_errors_in_a_newly_made_book_stop_even_from_the_start(tmp_path, monkeypa
     capsys.readouterr()
     assert h.main(["check"]) == 1
     assert "新しく出たエラー値の式 1 個" in capsys.readouterr().out
+
+
+def with_empty_chart_text():
+    """グラフの題の空の文字（Excel や LibreOffice が書く形）を作る。"""
+    import zipfile
+    with zipfile.ZipFile("book.xlsx") as z:
+        data = {i.filename: z.read(i) for i in z.infolist()}
+    n = next(x for x in data if x.startswith("xl/charts/chart"))
+    title = (b'<title><tx><rich><a:bodyPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/><a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+             b"<a:r><a:t></a:t></a:r></a:p></rich></tx></title>")
+    data[n] = data[n].replace(b"<chart>", b"<chart>" + title, 1)
+    assert title in data[n]
+    with zipfile.ZipFile("book.xlsx", "w") as z:
+        for k, v in data.items():
+            z.writestr(k, v)
+
+
+@needs_office
+def test_chart_text_turned_into_none_is_stopped_and_fixed(tmp_path, monkeypatch, capsys):
+    from openpyxl.descriptors.nested import NestedText
+    monkeypatch.setattr(NestedText, "from_tree", lambda self, node: node.text)      # ほかのテストが xlsx2py を読み込んで直していることがある
+    monkeypatch.chdir(tmp_path)
+    make()
+    with_empty_chart_text()
+    assert h.main(["init", "book.xlsx"]) == 0
+    edit(まとめ_B2="=1+2")      # openpyxl で保存すると、空の文字が None になる
+    spec("- 範囲: まとめ!*", "- 範囲: まとめ!*\n- 確認: まとめ!B2 = 3")
+    h.main(["confirm", "R3", "1+2=3"])
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    assert "グラフの空の文字 1 か所が「None」に変わった" in capsys.readouterr().out
+    before = h.changes(h.Book(Path("history/0001_book.xlsx")), h.Book(Path("book.xlsx")))
+    assert h.main(["fix"]) == 0
+    assert h.none_added(Path("history/0001_book.xlsx"), Path("book.xlsx")) == 0 and list(Path("history").glob("replaced_*_book.xlsx"))
+    assert h.changes(h.Book(Path("history/0001_book.xlsx")), h.Book(Path("book.xlsx"))) == before
+    assert h.main(["check"]) == 0
+
+
+def test_find_a_cell_address_and_layout_of_a_range(proj, capsys):
+    wb = openpyxl.load_workbook("book.xlsx")
+    ws = wb["まとめ"]
+    ws["A1"], ws["A2"], ws["A3"] = "集計 B8 を見る", "B80 を見る", "=集計!$B$8"
+    ws.merge_cells("A5:B5")
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    h.main(["brief", "--find", "B8"])
+    out = capsys.readouterr().out
+    assert "まとめ!A1" in out and "まとめ!A3" in out and "まとめ!A2" not in out
+    h.main(["brief", "--cell", "まとめ!A1:B6"])
+    assert "結合 A5:B5" in capsys.readouterr().out
+    h.main(["brief", "--cell", "集計!D1:E9"])
+    assert "グラフ D2" in capsys.readouterr().out

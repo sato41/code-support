@@ -364,3 +364,23 @@ def test_values_and_looks_hidden_under_a_merge_survive(tmp_path):
     import xlsx2py
     edit(tmp_path / "again.xlsx", tmp_path / "lost.xlsx", SHEET, (b1, b1.replace(b"<v>5</v>", b"")))
     assert xlsx2py.diff(tmp_path / "book.xlsx", tmp_path / "lost.xlsx") == ["Sheet: 値・式 1 か所（B1）"]
+
+
+def test_empty_text_in_a_chart_stays_empty(tmp_path):
+    """openpyxl は、グラフの空の文字を None という文字に変える。変換した .py では空のまま残す。"""
+    from openpyxl.chart import BarChart, Reference
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    for r in range(1, 4):
+        ws.append([r])
+    ch = BarChart()
+    ch.add_data(Reference(ws, min_col=1, min_row=1, max_row=3))
+    ch.title = "XYZ"
+    ws.add_chart(ch, "C2")
+    wb.save(tmp_path / "plain.xlsx")
+    edit(tmp_path / "plain.xlsx", tmp_path / "book.xlsx", "xl/charts/chart1.xml", (b">XYZ<", b"><"))
+    r = subprocess.run([sys.executable, str(TOOL), "book.xlsx", "make.py"], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, r.stdout + r.stderr
+    subprocess.run([sys.executable, "make.py", "again.xlsx"], cwd=tmp_path, check=True, capture_output=True)
+    with zipfile.ZipFile(tmp_path / "again.xlsx") as z:
+        assert b"None" not in z.read("xl/charts/chart1.xml")
