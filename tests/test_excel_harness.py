@@ -3528,3 +3528,138 @@ def test_long_books_are_followed_quickly():
     start = time.time()
     assert len(book.dependents({c for c in book.cells if c not in book.formulas})) == 10000
     assert time.time() - start < 10
+
+
+def set_app(path, name):
+    """どのソフトで保存したブックに見えるかを変える。"""
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    files["docProps/app.xml"] = re.sub(rb"<Application>.*?</Application>", f"<Application>{name}</Application>".encode(), files["docProps/app.xml"])
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, x in files.items():
+            z.writestr(n, x)
+
+
+@needs_office
+def test_code_in_the_skill_makes_a_new_book(tmp_path, monkeypatch):
+    """SKILL.md の「新しく作るとき」を、作る → 残す → 次の会話で直す、まで動かす。"""
+    skill = Path(h.__file__).with_name("SKILL.md").read_text(encoding="utf-8")
+    base, make_code = re.search(r"```python\n(.*?)```", skill, re.S)[1], re.search(r"## 新しく作るとき.*?```python\n(.*?)```", skill, re.S)[1]
+    top = tmp_path / "data"
+    (top / "Skills/excel-work").mkdir(parents=True)
+    shutil.copyfile(h.__file__, top / "Skills/excel-work/excel_harness.py.txt")
+
+    def go(code):
+        code = code.replace("/mnt/data", str(top)).replace("ブック.xlsx", "家計.xlsx")
+        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    fill = "ws = wb.active; ws.title = '表'\nfor r in (['品', '数'], ['a', 1], ['b', 2], ['計', '=SUM(B2:B3)']): ws.append(r)\n"
+    r = go(make_code.replace("# ここで作る\n", fill) + base.replace("FIRST = False", "FIRST = True ") + '\nrun("done", "新しく作った")\n')
+    assert "できた（版 2）" in r.stdout and "作ったブック: シート 1 枚、式 1 個" in r.stdout and "表!B4（計・数） = 3" in r.stdout, r.stdout + r.stderr
+    keep = re.findall(r"残すファイル.*?: (.+)", r.stdout)[-1].split("、")
+    assert keep == ["家計.xlsx", "history_pack.txt"]
+    kept = {n: (top / "新しいフォルダ" / n).read_bytes() for n in keep}
+    top = tmp_path / "次の会話"
+    (top / "Works").mkdir(parents=True)
+    shutil.copyfile(h.__file__, top / "excel_harness.py.txt")
+    for n, x in kept.items():
+        (top / "Works" / n).write_bytes(x)
+    r = go(base + 'sys.path.insert(0, "."); import excel_harness, openpyxl\nw = openpyxl.load_workbook(BOOK); w["表"]["B2"] = 5; w.save(BOOK)\nrun("done", "a を直した")\n')
+    assert "できた（版 3）" in r.stdout and "3 → 7" in r.stdout, r.stdout + r.stderr
+
+
+@needs_office
+def test_new_book_is_checked_from_the_start(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({"表!A1": 1, "表!A2": "=1/0", "表!A3": "=無い名前+1"})
+    assert h.main(["brief", "作る"]) == 0 and "book.xlsx、history_pack.txt" in capsys.readouterr().out
+    assert h.main(["done", "新しく作った"]) == 1
+    out = capsys.readouterr().out
+    assert "無い名前" in out and "エラー値" in out and "前の版からある" not in out
+    write_book({"表!A1": 1, "表!A2": "=A1*2"})
+    assert h.main(["done", "新しく作った"]) == 0
+    assert h.main(["done", "見出しを直した"]) == 1 and "前の版から変わっていない" in capsys.readouterr().out      # 直し忘れは見逃さない
+
+
+@needs_office
+@pytest.mark.parametrize("change", ["足した", "書き換えた", "消した"])
+def test_shapes_the_person_changed_are_not_undone(tmp_path, monkeypatch, capsys, change):
+    monkeypatch.chdir(tmp_path)
+    before, after = {"足した": ([], ["新しい注意"]), "書き換えた": (["10月"], ["11月"]), "消した": (["10月"], [])}[change]
+
+    def draw(texts):
+        write_book(bill(ITEMS))
+        add_shapes("book.xlsx", texts) if texts else set_app("book.xlsx", "Microsoft Excel")
+    draw(before)
+    assert h.main(["brief", "x"]) == 0
+    draw(after)
+    set_app("book.xlsx", "Microsoft Excel 16")
+    assert h.main(["log"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["C2"] = 11
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "価を直した"]) == 0, capsys.readouterr().out
+    import zipfile
+    with zipfile.ZipFile("book.xlsx") as z:
+        text = "".join(z.read(n).decode() for n in z.namelist() if "drawings/drawing" in n and n.endswith(".xml"))
+    assert all(t in text for t in after) and ("10月" not in text or "10月" in after)
+    assert not Path("history_hand.xlsx").exists()
+
+
+@needs_office
+def test_shapes_follow_a_renamed_sheet_and_buttons_do_not_break_the_book(tmp_path, monkeypatch, capsys):
+    import zipfile
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    add_shapes("book.xlsx", ["注意"])
+    with zipfile.ZipFile("book.xlsx") as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    x = files["xl/drawings/drawing1.xml"]
+    button = re.search(rb"<xdr:twoCellAnchor>.*?</xdr:twoCellAnchor>", x, re.S)[0].replace("注意".encode(), "ボタン".encode()).replace(b"</xdr:nvSpPr>", b'<a14:compatExt spid="1"/></xdr:nvSpPr>')
+    wrap = (b'<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" Requires="a14">'
+            + button + b"</mc:Choice><mc:Fallback/></mc:AlternateContent>")
+    files["xl/drawings/drawing1.xml"] = x.replace(b"</xdr:wsDr>", wrap + b"</xdr:wsDr>")
+    with zipfile.ZipFile("book.xlsx", "w", zipfile.ZIP_DEFLATED) as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"].title = "明細 2月"
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    h.main(["done", "名前を変えた"])
+    out = capsys.readouterr().out
+    assert "図形 1 個を、前のブックから戻した" in out, out
+    openpyxl.load_workbook("book.xlsx")
+    assert h.main(["done", "名前を変えた", "--removed-ok", "ボタンは無くてよい"]) == 0, capsys.readouterr().out
+    assert h.parts(Path("book.xlsx"))["図形"] == 1
+
+
+@needs_office
+def test_numbers_office_cannot_compute_are_shown_as_before(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({**bill(ITEMS), "計!A1": "引いた値", "計!B1": "=_xlfn.XLOOKUP(20,明細!C2:C4,明細!B2:B4)"})
+    assert h.main(["brief", "x"]) == 0
+    p = h.Project(tmp_path)
+    p.keep_results(p.base_book, {**p.results(), ("計", 1, 2): 120}) if p.results() else None
+    s = Path("spec.md").read_text(encoding="utf-8")
+    Path("spec.md").write_text(re.sub(r"(- 範囲: 計!\*\n)", r"\1- 確認: 計!B1 = 120\n", s), encoding="utf-8")
+    write_book({**bill(ITEMS), "計!A1": "引いた値", "計!B1": "=_xlfn.XLOOKUP(20,明細!C2:C4,明細!B2:B4)", "計!A5": "メモ"})
+    capsys.readouterr()
+    assert h.main(["done", "メモ"]) == 0, capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "#NAME" not in out and "120（変わらない）" in out, out
+
+
+@needs_office
+def test_hand_edited_book_can_become_the_source_again(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    Path("作成.py").write_text("import sys, openpyxl\nwb = openpyxl.Workbook()\nwb.active['A1'] = 1\nwb.active['A2'] = '=A1*2'\nwb.save(sys.argv[1])\n", encoding="utf-8")
+    assert h.main(["init", "表.xlsx", "--py", "作成.py"]) == 0
+    wb = openpyxl.load_workbook("表.xlsx")
+    wb.active["A1"] = 5
+    wb.save("表.xlsx")
+    assert h.main(["brief", "続き"]) == 1 and "code --end --keep-book" in capsys.readouterr().err
+    assert h.main(["code", "--end", "--keep-book"]) == 0 and h.main(["done", "本人の変更"]) == 0, capsys.readouterr()
+    assert openpyxl.load_workbook("表.xlsx").active["A1"].value == 5 and Path("作成.py").exists()

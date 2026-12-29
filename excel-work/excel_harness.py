@@ -929,13 +929,21 @@ def drawings(z: zipfile.ZipFile) -> dict[str, tuple[str, str | None]]:
     return out
 
 
+def by_openpyxl(path: Path) -> bool:
+    """openpyxl（AI の直し）で保存したブックか。"""
+    with zipfile.ZipFile(path) as z:
+        return "docProps/app.xml" in z.namelist() and b"penpyxl" in z.read("docProps/app.xml")
+
+
 def put_back_shapes(old: Path, new: Path) -> int:
     """openpyxl で保存すると落ちる図形（テキストボックス・矢印など）を、前のブックから戻す。openpyxl で保存したのでなければ、本人が消したものなので戻さない。"""
+    if not by_openpyxl(new):
+        return 0
     with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
-        if "docProps/app.xml" not in b.namelist() or b"penpyxl" not in b.read("docProps/app.xml"):
-            return 0
         was, now, files, count = drawings(a), drawings(b), {}, 0
+        names = {v: k for k, v in renamed_sheets(Book(old), Book(new)).items()} if any(src and x not in now for x, (_, src) in was.items()) else {}
         for sheet, (_, src) in was.items():
+            sheet = names.get(sheet, sheet)
             if not src or sheet not in now:
                 continue
             part, to = now[sheet]
@@ -943,10 +951,11 @@ def put_back_shapes(old: Path, new: Path) -> int:
                 continue
             data = a.read(src)
             spaces = b" ".join(m[0] for m in re.finditer(rb'xmlns:\w+="[^"]*"', data[:data.find(b">", data.find(b"<xdr:wsDr"))]))
+            data = re.sub(rb"<mc:AlternateContent\b.*?</mc:AlternateContent>", lambda m: b"" if ANCHOR.search(m[0]) else m[0], data, flags=re.S)      # ボタンやチェックボックスは、ほかの部品も要るので戻せない
             keep = []
             for m in ANCHOR.finditer(data):
                 x = re.sub(rb"<a:hlinkClick\b[^>]*/>", b"", m[0])
-                if SHAPE.search(x) and not re.search(rb"\br:(?:id|embed|link)=", x):      # 画像を含む図形は、画像の部品も要るので戻せない
+                if SHAPE.search(x) and not re.search(rb"\br:(?:id|embed|link)=|compatExt", x):      # 画像を含む図形は、画像の部品も要るので戻せない
                     had = set(re.findall(rb"xmlns:\w+(?==)", x[:x.find(b">")]))
                     more = b" ".join(y for y in spaces.split(b" ") if y.split(b"=")[0] not in had)
                     keep.append(re.sub(rb"^<xdr:\w+", lambda k: k[0] + b" " + more, x, count=1))
@@ -978,6 +987,15 @@ def put_back_shapes(old: Path, new: Path) -> int:
                 c.writestr(i, files.pop(i.filename, None) or b.read(i))
             for k, v in files.items():
                 c.writestr(k, v)
+    try:      # 読めるものができたときだけ、置き換える
+        with zipfile.ZipFile(tmp) as z:
+            for n in z.namelist():
+                if re.match(r"xl/(?:drawings|worksheets)/[^/]+\.xml$|\[Content", n) or n.endswith(".rels"):
+                    ET.fromstring(z.read(n))
+        openpyxl.load_workbook(io.BytesIO(tmp.read_bytes())).close()
+    except Exception:
+        tmp.unlink()
+        return 0
     tmp.replace(new)
     return count
 
@@ -1178,6 +1196,7 @@ class Project:
         self.source = root / self.state["py"] if self.state.get("py") else None
         self._before: tuple | None = None
         self.moved: dict[Cell, tuple] | None = None      # 前の版と結果が違う式
+        self.newborn = False      # AI が作ったばかりのブックの、最初の点検か
         self.still = 0      # 移っただけで結果は同じ式の数
         self.vals: dict[Cell, object] | None = None      # check が計算した結果
         self.rewrite: list[tuple[str, str, str]] = []      # 覚えた数字の書き換え（項目, 前, 後）
@@ -1297,7 +1316,7 @@ class Project:
             base = self.base_book
             hand = name_changes(base, now)[:5] + show_changes(changes(base, now), 5)
             raise Stop(f"{self.state['book']} が .py を通さずに直されている。作り直すと消えるので止めた。\n  最後の合格版との違い: "
-                       + "\n  ".join(hand or ["名前の定義など"]) + f"\nその変更を {self.source.name} に移し、{self.state['book']} を別の場所へ移してからやり直す"
+                       + "\n  ".join(hand or ["名前の定義など"]) + f"\nその変更を {self.source.name} に移し、{self.state['book']} を別の場所へ移してからやり直す。手で直した今のブックのほうを残すなら code --end --keep-book"
                        f'（全部を見るには save "手直し" --wip のあと、diff {self.state["versions"][-1]["n"]} {self.state["versions"][-1]["n"] + 1} --all）')
         if now and old and self.state["py_print"] == self.py_print():
             return now
@@ -1390,6 +1409,23 @@ class Project:
         got = {"book": digest(self.base().read_bytes()), "cells": [(c, plain_result(vals.get(c))) for c in book.formulas]}
         self.at(RESULTS).write_text(json.dumps(got, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
+    def note_hand(self) -> bool:
+        """前の版のあとで本人が Excel で保存し直したブックを控える。次の AI の直しで落ちた図形などを、ここから戻すため。"""
+        if self.source or not self.book_path.exists():
+            return False
+        sha = digest(self.book_path.read_bytes())
+        if any(v["files"].get(self.state["book"]) == sha for v in self.state["versions"]) or by_openpyxl(self.book_path):
+            return False
+        shutil.copyfile(self.book_path, self.at("hand.xlsx"))
+        self.state["hand"] = sha
+        self.write_state()
+        return True
+
+    def look_base(self) -> Path:
+        """図形やグラフなどを比べる相手: 本人が保存し直したブックがあればそれ、無ければ前の合格版。"""
+        x = self.at("hand.xlsx")
+        return x if self.state.get("hand") and x.exists() and digest(x.read_bytes()) == self.state["hand"] else self.base()
+
     def save(self, message: str, kind: str, summary: list[str]) -> int:
         n = self.state["versions"][-1]["n"] + 1 if self.state["versions"] else 1
         files = {}
@@ -1402,6 +1438,8 @@ class Project:
             who = "?"
         when = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         self.state.pop("restored", None)
+        if kind != WIP and self.state.pop("hand", None):
+            self.at("hand.xlsx").unlink(missing_ok=True)
         self.state["versions"].append({"n": n, "time": when, "who": who, "kind": kind, "message": message, "files": files, "py": self.state.get("py"),
                                        "made": {k: self.state.get(k) for k in MADE} if self.source else None})
         with open(self.at("LOG.md"), "a", encoding="utf-8") as f:
@@ -2506,7 +2544,7 @@ def set_guide(p: Project) -> None:
         guide.write_text(text, encoding="utf-8")
 
 
-def to_code(p: Project, end: bool) -> int:
+def to_code(p: Project, end: bool, keep_book: bool = False) -> int:
     """大きく作り直すときの切り替え。始める: ブックをコードにして正本にする。終える: Excel を直接直す形に戻す。覚えた数字と履歴はそのまま。"""
     root, name = p.root, p.state["book"]
     if p.state.get("waiting") or p.version()["kind"] == WIP and p.book_path.exists() and Book(p.book_path).fingerprint() != p.base_book.fingerprint():
@@ -2514,6 +2552,13 @@ def to_code(p: Project, end: bool) -> int:
     if end:
         if not p.source:
             raise Stop("いまは Excel を直接直す形になっている")
+        if keep_book:
+            drop_code(p)
+            p.source = None
+            set_guide(p)
+            p.write_state()
+            print("今のブックを正本にして、Excel を直接直す形に戻した。続けて done \"本人の変更\" で残す")
+            return 0
         p.build()
         if set(p.dirty()) - {SPEC}:
             raise Stop("まだ done していない直しがある。先に done する")
@@ -2742,9 +2787,9 @@ def finish_restored(p: Project, book: Book, back: dict, message: str) -> int:
 
 def finish(p: Project, message: str, removed_ok: str | None) -> int:
     """直したあとの仕上げを1回で済ませる: グラフの修復・点検・記録・保存・報告。"""
-    if p.source is None and p.book_path.exists() and none_added(p.base(), p.book_path) and not chart_texts(p.base())["None"]:
+    if p.source is None and p.book_path.exists() and none_added(p.look_base(), p.book_path) and not chart_texts(p.look_base())["None"]:
         fix_none(p.book_path)
-    if p.source is None and p.book_path.exists() and not re.search("図|矢印|テキスト", removed_ok or "") and (n := put_back_shapes(p.base(), p.book_path)):
+    if p.source is None and p.book_path.exists() and not re.search("図|矢印|テキスト", removed_ok or "") and (n := put_back_shapes(p.look_base(), p.book_path)):
         print(f"保存で落ちた図形 {n} 個を、前のブックから戻した（位置は前のまま）")
     book = p.build()
     back = next((v for v in p.state["versions"] if v["n"] == p.state.get("restored") and v["kind"] != WIP), None)
@@ -2764,8 +2809,11 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
         if re.fullmatch(r"版 \d+ に戻した", p.version()["message"]):
             print(f"戻したあとの中身は、もう残してある（版 {p.version()['n']}）")
             return 0
-        print("前の版から変わっていない。直したはずなら、直したあとで前のブックをもう一度渡して、上書きした可能性がある。直す・done・残すファイルの保存を、1回の実行で続けてやり直す")
-        return 1
+        p.newborn = (p.source is None and bool(re.search("新しく|新規|作った|作成", message)) and by_openpyxl(p.book_path)
+                     and len({v["files"].get(p.state["book"]) for v in p.state["versions"]}) == 1)
+        if not p.newborn:
+            print("前の版から変わっていない。直したはずなら、直したあとで前のブックをもう一度渡して、上書きした可能性がある。直す・done・残すファイルの保存を、1回の実行で続けてやり直す")
+            return 1
     ch, _, _, _, named = impact(p, book, items)
     gone = moves(p.base_book, book, ch)
     ng, un, warn = check(p, book, items, removed_ok, easy=True)
@@ -2828,7 +2876,7 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
     came = set(gone.values())
     left = {c: v for c, v in ch.items() if not (c in gone and (c not in book.cells or c in came) or c in came and c not in p.base_book.cells)}
     rows, every = result_changes(p, book, items, p.vals) if p.vals is not None else ([], [])
-    said = [f"変えた所 {len(left)} セル", *named[:5], *show_changes(left, 6, book)]
+    said = [f"作ったブック: シート {len(book.sheets)} 枚、式 {len(book.formulas)} 個"] if p.newborn else [f"変えた所 {len(left)} セル", *named[:5], *show_changes(left, 6, book)]
     if gone:
         said.append(f"行や列がずれて場所が移っただけのセル {len(gone)} 個")
     shown = known_rows(p, book, [t for i in items for t in i.tests if not t.startswith("なし")]) if p.vals is not None else []
@@ -3258,7 +3306,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             odd["かっこの数が合わない"].append(c)
         if len(f) > 8192:
             odd["式が長すぎる（8192文字まで）"].append(c)
-    started = p.source is None or any(v["kind"] == "合格" for v in p.state["versions"])      # .py で作り始めたばかりのブックの壊れは、AI が作ったもの
+    started = p.source is None and not p.newborn or any(v["kind"] == "合格" for v in p.state["versions"])      # .py で作り始めたばかりのブックの壊れは、AI が作ったもの
 
     def had_before(cells: list[Cell], had) -> list[Cell]:
         """前の版にも同じ形の式で同じ壊れがあったものを除く（行を足して番地がずれたものも）。"""
@@ -3314,7 +3362,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         warn.append(f"上下と違う式か、式の列に直接入れた数値: {some(odd_one)}")
     # 前の合格版と比べて失われたもの
     ch = changes(old, book)
-    before, after = parts(p.base()), parts(p.book_path)
+    before, after = parts(p.look_base()), parts(p.book_path)
     lost = [f"{k} {before[k]}→{after[k]}" for k in before if after[k] < before[k]]
     gone = moves(old, book, ch)
     if gone:
@@ -3513,6 +3561,8 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             blind = unknown_to_office(book) if "LibreOffice" in how else set()
             hot = blind & {*ch, *book.dependents(set(ch))} if easy else blind
             if blind and not hot:
+                if easy and (prior_ := p.before()[0]):      # ここでは計算できない式は、前の版の値のまま
+                    vals.update({c: prior_[c] for c in blind if c in prior_})
                 warn.append(f"LibreOffice が計算できない関数を使う式と、その影響先 {len(blind)} 個は、前の版のままなので計算していない: {some(blind)}")
             if hot:
                 un.append(f"LibreOffice が計算できない関数か、引用符の付いたシートをまたぐ範囲（'1月:3月'!A1）を使う式と、その影響先 {len(blind)} 個: {some(blind)}。INDEX+MATCH や SUMIFS、シートごとの足し算などに書き換えるか、"
@@ -3615,7 +3665,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             if "LibreOffice" in how and (days := [c for c, f in book.formulas.items() if re.search(r'TEXT\(.*"[^"]*(aaa|ddd)', f, re.I)]):
                 warn.append(f"曜日の文字は LibreOffice と Excel で違うことがある（日本語の曜日が英語になる）: {some(days)}")
             fine = [c for c in bad if any(inside(c, b) for i in items for b in i.errors_ok)]
-            mine = p.source is None or any(v["kind"] == "合格" for v in p.state["versions"])      # .py で作り始めたばかりのブックのエラーは、AI が作ったもの
+            mine = p.source is None and not p.newborn or any(v["kind"] == "合格" for v in p.state["versions"])      # .py で作り始めたばかりのブックのエラーは、AI が作ったもの
             if mine and set(bad) - set(fine) and (before := p.before()[0]):
                 back = {d: c for c, d in gone.items()}
                 was = [c for c in set(bad) - set(fine) if before.get(back.get(c, c)) == vals[c]]
@@ -4245,7 +4295,8 @@ def to_keep(root: Path) -> str:
     """次も使うために残すファイル。"""
     got = json.loads((root / f"{HISTORY}_state.json").read_text(encoding="utf-8"))
     names = [got["book"], f"{HISTORY}_{PACK}"]
-    if len(got["versions"]) == 1 or all(v["files"].get(got["book"]) == got["versions"][0]["files"].get(got["book"]) for v in got["versions"]):
+    first = root / f"{HISTORY}_{got['versions'][0]['n']:04d}_{got['book']}"
+    if (not first.exists() or not by_openpyxl(first)) and all(v["files"].get(got["book"]) == got["versions"][0]["files"].get(got["book"]) for v in got["versions"]):
         return f"■ 残すファイル（次の会話で要る。残る場所へ、ファイルごと上書き保存する）: {names[1]}\n  （ブックは変えていないので、今あるもののままでよい。履歴と設計書は {names[1]} に入っている。ほかのファイルは残さない。古いものが混ざる元になる）"
     return f"■ 残すファイル（次の会話で要る。残る場所へ、ファイルごと上書き保存する）: {'、'.join(names)}\n  （履歴・設計書{'・作成用のコード' if got.get('py') else ''}は {HISTORY}_{PACK} に入っている。ほかのファイルは残さない。古いものが混ざる元になる）"
 
@@ -4342,6 +4393,8 @@ def command(a: argparse.Namespace) -> int:
     p = Project(root)
     if a.cmd in ("brief", "impact", "check", "save", "done", "code", "log") and (old := older_files(p)):
         print(old + "\n")
+    if a.cmd in ("brief", "log") and p.note_hand() and a.cmd == "log":
+        print("本人が Excel で保存し直したブックを控えた（図形・色などの直しは、次の done で落とさない）\n")
     if not (root / SPEC).exists() and (n := next((v["n"] for v in reversed(p.state["versions"]) if p.stored(v["n"], SPEC).exists()), None)):
         shutil.copyfile(p.stored(n, SPEC), root / SPEC)
         print(f"{SPEC} が無くなっていたので、版 {n} から戻した", file=sys.stderr)
@@ -4424,7 +4477,7 @@ def command(a: argparse.Namespace) -> int:
         print(f"途中の控えとして残した: 版 {p.save(a.message, WIP, [])}（点検していない。渡さない）")
         return 0
     if a.cmd == "code":
-        return to_code(p, a.end)
+        return to_code(p, a.end, a.keep_book)
     if a.cmd == "done":
         return finish(p, a.message, a.removed_ok)
     if a.cmd == "brief" and a.code:
@@ -4565,7 +4618,7 @@ def main(argv: list[str] | None = None) -> int:
     add("impact")
     add("fix")
     add("done", (["message"], {}), (["--removed-ok"], {"metavar": "理由"}))
-    add("code", (["--end"], {"action": "store_true"}))
+    add("code", (["--end"], {"action": "store_true"}), (["--keep-book"], {"action": "store_true"}))
     add("ok", (["cells"], {"nargs": "+"}), (["--from"], {"dest": "was", "metavar": "元の場所"}))
     add("confirm", (["words"], {"nargs": "+"}))
     add("check", (["--removed-ok"], {"metavar": "理由"}))
