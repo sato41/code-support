@@ -3329,7 +3329,7 @@ def add_shapes(path, texts, app="Microsoft Excel"):
     import zipfile
     main = "http://schemas.openxmlformats.org/drawingml/2006"
     box = "".join(f'<xdr:twoCellAnchor><xdr:from><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{k * 4}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>8</xdr:col><xdr:colOff>0</xdr:colOff>'
-                  f'<xdr:row>{k * 4 + 3}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="{k + 2}" name="T{k}"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/>'
+                  f'<xdr:row>{k * 4 + 3}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="{k + 2}" name="T{k}"><a:extLst><a:ext uri="{{FF2B5EF4-FFF2-40B4-BE49-F238E27FC236}}"><a16:creationId xmlns:a16="http://schemas.microsoft.com/office/drawing/2014/main" id="{{00000000-0008-0000-0000-00000{k}000000}}"/></a:ext></a:extLst></xdr:cNvPr><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/>'
                   f'<a:ext cx="900000" cy="400000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:p><a:r><a:t>{t}</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor>'
                   for k, t in enumerate(texts))
     with zipfile.ZipFile(path) as z:
@@ -4666,3 +4666,152 @@ def test_named_range_widened_with_the_rows_is_not_asked(tmp_path, monkeypatch, c
     make_([*items, ("新", 1, 1)])
     capsys.readouterr()
     assert h.main(["done", "1行足した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+@pytest.mark.parametrize("charts", [0, 1, 2])
+def test_shapes_survive_many_edits_in_a_row(tmp_path, monkeypatch, capsys, charts):
+    from openpyxl.chart import BarChart, Reference
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    for k in range(charts):
+        c = BarChart()
+        c.add_data(Reference(wb["明細"], min_col=2 + k, min_row=1, max_row=4), titles_from_data=True)
+        wb["明細"].add_chart(c, f"J{2 + k * 18}")
+    wb.save("book.xlsx")
+    add_shapes("book.xlsx", ["注意", "矢印", "印"])
+    assert h.main(["brief", "x"]) == 0
+    for k in range(11, 15):
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["明細"]["C2"] = k
+        wb.save("book.xlsx")
+        capsys.readouterr()
+        assert h.main(["done", f"{k} にした"]) == 0, capsys.readouterr().out
+        assert h.parts(Path("book.xlsx"))["図形"] == 3
+    import zipfile
+    with zipfile.ZipFile("book.xlsx") as z:
+        x = next(z.read(n).decode() for n in z.namelist() if re.fullmatch(r"xl/drawings/drawing\d+\.xml", n))
+    assert len(re.findall("a16:creationId", x)) == 3 and len(x) < 12000      # 直すたびに名前空間の宣言が増えない
+
+
+@needs_office
+def test_book_too_heavy_to_compute_here_has_a_way_out(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    assert h.main(["brief", "x"]) == 0
+    write_book({**bill(ITEMS), "明細!C2": 11})
+    monkeypatch.setattr(h, "values", lambda *a: (None, "LibreOffice の計算が 90 秒で終わらない。"))
+    capsys.readouterr()
+    assert h.main(["done", "価を直した"]) == 2
+    out = capsys.readouterr().out
+    assert "①" in out and "残すファイル" in out and "まだ、残る場所へ保存しない" not in out, out
+    assert h.Project(tmp_path).version()["kind"] == h.WIP
+
+
+@needs_office
+def test_history_of_another_book_is_not_mixed(tmp_path, monkeypatch, capsys):
+    packs = {}
+    for name in ("甲", "乙"):
+        (tmp_path / name).mkdir()
+        monkeypatch.chdir(tmp_path / name)
+        write_book(bill(ITEMS))
+        Path("book.xlsx").rename(f"{name}.xlsx")
+        assert h.main(["--book", f"{name}.xlsx", "brief", "x"]) == 0
+        packs[name] = Path("history_pack.txt").read_bytes()
+    monkeypatch.chdir(tmp_path / "甲")
+    Path("乙.xlsx").write_bytes((tmp_path / "乙" / "乙.xlsx").read_bytes())
+    Path("history_pack.txt").write_bytes(packs["乙"])
+    capsys.readouterr()
+    assert h.main(["--book", "乙.xlsx", "brief", "続き"]) == 1
+    err = capsys.readouterr().err
+    assert "別のブック" in err and "甲.xlsx" in err and "乙.xlsx" in err and "別のフォルダ" in err, err
+
+
+@needs_office
+def test_sparklines_follow_a_renamed_sheet(tmp_path, monkeypatch, capsys):
+    import zipfile
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    with zipfile.ZipFile("book.xlsx") as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    ext = ('<extLst><ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:sparklineGroups xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">'
+           "<x14:sparklineGroup><x14:sparklines><x14:sparkline><xm:f>明細!B2:B4</xm:f><xm:sqref>F2</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst>")
+    files["xl/worksheets/sheet1.xml"] = files["xl/worksheets/sheet1.xml"].replace(b"</worksheet>", ext.encode() + b"</worksheet>")
+    with zipfile.ZipFile("book.xlsx", "w", zipfile.ZIP_DEFLATED) as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    set_app("book.xlsx", "Microsoft Excel")
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"].title = "明細 2月"
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "名前を変えた"]) == 0, capsys.readouterr().out
+    with zipfile.ZipFile("book.xlsx") as z:
+        assert "<xm:f>'明細 2月'!B2:B4</xm:f>" in z.read("xl/worksheets/sheet1.xml").decode()
+
+
+@needs_office
+def test_copied_month_sheet_without_its_lists_is_noticed(tmp_path, monkeypatch, capsys):
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.styles import PatternFill
+    from openpyxl.worksheet.datavalidation import DataValidation
+    monkeypatch.chdir(tmp_path)
+
+    def month(wb, name):
+        ws = wb[name] if name in wb.sheetnames else wb.create_sheet(name)
+        for r, x in enumerate((["品", "数"], ["a", 1], ["b", 2], ["c", 3]), 1):
+            for k, v in enumerate(x, 1):
+                ws.cell(r, k).value = v
+        ws["A5"], ws["B5"] = "計", "=SUM(B2:B4)"
+        return ws
+
+    def dress(ws):
+        dv = DataValidation(type="list", formula1='"a,b,c"')
+        dv.add("A2:A4")
+        ws.add_data_validation(dv)
+        ws.conditional_formatting.add("B2:B4", CellIsRule(operator="greaterThan", formula=["2"], fill=PatternFill(bgColor="FF0000")))
+    wb = openpyxl.Workbook()
+    wb.active.title = "1月"
+    dress(month(wb, "1月"))
+    wb.save("book.xlsx")
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb.copy_worksheet(wb["1月"]).title = "2月"
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "2月を足した"]) == 0
+    out = capsys.readouterr().out
+    assert "足したシート「2月」に、同じ作りの「1月」にある入力規則・条件付き書式が無い" in out, out
+    dress(openpyxl.load_workbook("book.xlsx")["2月"])
+    wb = openpyxl.load_workbook("book.xlsx")
+    dress(wb["2月"])
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "付けた"]) == 0
+
+
+@needs_office
+def test_reason_is_true_when_only_the_sign_changed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cells = {"表!A1": "部", "表!B1": "予算", "表!C1": "実績", "表!D1": "差", **{f"表!A{r}": f"部{r}" for r in (2, 3, 4)}, **{f"表!B{r}": 100 for r in (2, 3, 4)}, "表!C2": 95, "表!C3": 98, "表!C4": 95,
+             **{f"表!D{r}": f"=C{r}-B{r}" for r in (2, 3, 4)}, "表!A5": "合計", **{f"表!{c}5": f"=SUM({c}2:{c}4)" for c in "BCD"}}
+    write_book(cells)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "表!C5", "表!D5"]) == 0
+    write_book({**cells, "表!C2": 110})
+    capsys.readouterr()
+    assert h.main(["done", "実績を直した"]) == 1
+    out = capsys.readouterr().out
+    assert "表!D5（合計・差） -12 → 3。式は変えていないが、もとの値が変わって、符号か桁が変わった" in out and asked_cells(out) == ["表!D5"], out
+
+
+@needs_office
+@pytest.mark.parametrize("formula", ['=IF(C{r}>=B{r},"達成","未達")', "=RANK(C{r},C$2:C$4)"])
+def test_judgement_column_needs_no_total(tmp_path, monkeypatch, capsys, formula):
+    monkeypatch.chdir(tmp_path)
+    cells = {"表!A1": "部", "表!B1": "予算", "表!C1": "実績", **{f"表!A{r}": f"部{r}" for r in (2, 3, 4)}, **{f"表!B{r}": 100 for r in (2, 3, 4)}, **{f"表!C{r}": 90 + r * 3 for r in (2, 3, 4)}, "表!A5": "合計", "表!B5": "=SUM(B2:B4)", "表!C5": "=SUM(C2:C4)"}
+    write_book(cells)
+    assert h.main(["brief", "x"]) == 0
+    write_book({**cells, "表!D1": "判定", **{f"表!D{r}": formula.format(r=r) for r in (2, 3, 4)}})
+    assert h.main(["done", "判定の列を足した"]) == 0, capsys.readouterr().out

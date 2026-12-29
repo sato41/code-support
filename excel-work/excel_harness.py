@@ -302,7 +302,7 @@ def parse_cell(self, element, inner=WorkSheetParser.parse_cell):
 def parse_extensions(self, element, inner=WorkSheetParser.parse_extensions):
     """別のシートを見る入力規則を、Excel は openpyxl が読まない場所（拡張部分）に書くことがある。普通の形にして読み、AI が見て直せるようにする。"""
     with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message="(?:Data Validation|Conditional Formatting) extension")      # 残せないものは done が伝える
+        warnings.filterwarnings("ignore", message="(?:Data Validation|Conditional Formatting|Sparkline Group) extension")      # 残せないものは done が伝える
         inner(self, element)
     for x in element.iter():
         if not x.tag.endswith("}dataValidation") or "2009/9/main" not in x.tag:
@@ -1045,14 +1045,18 @@ def put_back_extras(old: Path, new: Path) -> int:
         return 0
     count, files = 0, {}
     with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
-        now = drawings(b)
-        for sheet, (src, _) in drawings(a).items():
+        now, was = drawings(b), drawings(a)
+        names = {v: k for k, v in renamed_sheets(Book(old), Book(new)).items()} if any(x not in now and EXTRA.search(a.read(src)) for x, (src, _) in was.items()) else {}
+        for sheet, (src, _) in was.items():
             got = EXTRA.findall(data := a.read(src))
+            sheet = names.get(sheet, sheet)
             if not got or sheet not in now or b"<extLst" in (to := b.read(now[sheet][0])):
                 continue
             spaces = re.findall(rb'xmlns:(\w+)="[^"]*"', head := data[:data.find(b">", data.find(b"<worksheet"))])
             body = b""
             for x in got:
+                for n, m_ in names.items():
+                    x = re.sub(rb"(<xm:f>)(?:'" + re.escape(html.escape(n.replace("'", "''"), quote=False).encode()) + rb"'|" + re.escape(html.escape(n, quote=False).encode()) + rb")!", lambda k: k[1] + html.escape(q_sheet(m_), quote=False).encode() + b"!", x)
                 tag = x[:x.find(b">")]
                 more = b" ".join(m[0] for m in re.finditer(rb'xmlns:(\w+)="[^"]*"', head) if m[1] in spaces and b"xmlns:" + m[1] + b"=" not in tag)
                 body += re.sub(rb"^<ext", b"<ext " + more, x, count=1)
@@ -1104,7 +1108,8 @@ def put_back_shapes(old: Path, new: Path, words: str = "") -> list[str]:
             if to and re.search(rb"<(?:xdr:)?(?:sp|cxnSp|grpSp)[ >]", b.read(to)):
                 continue
             data = a.read(src)
-            spaces = b" ".join(m[0] for m in re.finditer(rb'xmlns:\w+="[^"]*"', data[:data.find(b">", data.find(b"<xdr:wsDr"))]))
+            root_ = re.search(rb"<(?:\w+:)?wsDr\b[^>]*>", data)
+            spaces = b" ".join(dict.fromkeys(m[0] for m in re.finditer(rb'xmlns:\w+="[^"]*"', root_[0] if root_ else b"")))
             data = re.sub(rb"<mc:AlternateContent\b.*?</mc:AlternateContent>", lambda m: b"" if ANCHOR.search(m[0]) else m[0], data, flags=re.S)      # ボタンやチェックボックスは、ほかの部品も要るので戻せない
             keep = []
             for m in ANCHOR.finditer(data):
@@ -1147,8 +1152,9 @@ def put_back_shapes(old: Path, new: Path, words: str = "") -> list[str]:
                 if re.match(r"xl/(?:drawings|worksheets)/[^/]+\.xml$|\[Content", n) or n.endswith(".rels"):
                     ET.fromstring(z.read(n))
         openpyxl.load_workbook(io.BytesIO(tmp.read_bytes())).close()
-    except Exception:
+    except Exception as e:
         tmp.unlink()
+        print(f"注意: 図形を戻せなかった（{type(e).__name__}: {short(e, 80)}）", file=sys.stderr)
         return []
     tmp.replace(new)
     return count
@@ -2106,6 +2112,25 @@ def new_sheets(old: Book, new: Book) -> list[tuple[list[Cell], str]]:
     return out
 
 
+def bare_copies(old: Book, new: Book) -> list[str]:
+    """足したシートに、同じ作りの前からあるシートの入力規則・条件付き書式・グラフが無い（copy_worksheet は写さない）。"""
+    out, back, things = [], renamed_sheets(old, new), collections.defaultdict(set)
+    for kind, b in attached(new):
+        things[b[0]].add(kind)
+    with zipfile.ZipFile(new.path) as z:
+        for s, parts_ in charts_of(z).items():      # グラフは、置いてあるシートで数える
+            things[s].discard("グラフ")
+            if parts_:
+                things[s].add("グラフ")
+    for s in new.sheets:
+        if s in old.sheets or s in back:
+            continue
+        same = [t for t in new.sheets if t in old.sheets and alike(new, s, t)]
+        if same and (less := [k for k in ("入力規則", "条件付き書式", "グラフ") if k in things[same[-1]] and k not in things[s]]):
+            out.append(f"足したシート「{s}」に、同じ作りの「{same[-1]}」にある{'・'.join(less)}が無い。写し忘れでないかを見る")
+    return out[:3]
+
+
 def moved_columns(old: Book, new: Book, ch: dict[Cell, tuple]) -> list[tuple[list[Cell], str]]:
     """列を挿して中身が横へずれた表を、列の番号（VLOOKUP の 3 など）や元の範囲のまま見ている式。"""
     out = []
@@ -2336,6 +2361,9 @@ def left_empty(old: Book, new: Book, ch: dict[Cell, tuple]) -> list[tuple[list[C
                 if len(shape) > 1 and pattern(new.formulas[near[0]], r, k - 1) != pattern(new.formulas.get((s, r, k - 2), ""), r, k - 2):
                     continue
                 own = [(q[0], q[1], q[2] + 1, q[3], q[4] + 1) for q in new.refs(near[0])[0] if q[0] == s and q[2] == q[4] == k - 1]
+                mine = [new.formulas[x] for x in new.pick([(s, max(1, r - 60), k, r, k)]) if x in new.formulas]
+                if mine and all(re.search(r'"[^"]+"|RANK', f, re.I) for f in mine):      # 判定や順位の列には、合計は要らない
+                    continue
                 if own and any(is_number(new.cells.get(c)) or c in new.formulas for c in new.pick_some(own, 5)):
                     out.append(([near[0]], f"足した列の {a1(here)}{label(new, here)} が空。左の {a1(near[0])} には {short(new.formulas[near[0]], 40)} がある。入れ忘れでないか"))
     return out[:4]
@@ -2836,6 +2864,8 @@ def upper_name(book: Book, c: Cell) -> str:
 
 def label(book: Book, c: Cell) -> str:
     """そのセルが何の数字かの手がかり（同じ行の左と、同じ列の上にある文字）。表の切れ目は越えない。"""
+    if text_at(book, c) and not head_name(book, c):      # 見出しそのもの。左の見出しは、この列の名前ではない
+        return ""
     found, empty = [], 0
     for k in range(c[2] - 1, max(0, c[2] - 13), -1):
         x = (c[0], c[1], k)
@@ -3472,7 +3502,7 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
             print("答えを待つ間に消えないように、下の「残すファイル」を今すぐ保存する")
             return 1
         spec.write_text(before_spec, encoding="utf-8")
-        if len(p.asked) == len(ng) and p.vals is not None:      # 壊れてはいない。本人の Excel で計算し直してもらうだけ
+        if len(p.asked) == len(ng):      # 壊れてはいない。本人の Excel で計算し直してもらうだけ
             p.state.pop("waiting", None)
             if p.dirty():
                 p.save(message + "（本人が Excel で計算し直すのを待っている）", WIP, [])
@@ -4082,7 +4112,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             ng.append(f"数や日付が、文字として入っている: {some(wrong)}（例: {short(book.cells[wrong[0]], 20)}）。合計などに入らないので、数か日付で入れ直す（「円」などは表示形式で付ける）")
         if bad_size := [c for c in book.formulas if c in ch and uneven(book, c)]:
             ng.append(f"SUMIFS などで、範囲の大きさがそろっていない: {some(bad_size)}。Excel ではエラーになる（IFERROR で隠れる）。同じ行数にそろえる")
-        for text in reversed(lost_rows(old, book, ch) + odd_changes(old, book, ch, gone) + looks_changed(old, book)):
+        for text in reversed(lost_rows(old, book, ch) + odd_changes(old, book, ch, gone) + looks_changed(old, book) + bare_copies(old, book)):
             warn.insert(0, text)
         slipped, grown = not_followed(old, book, ch)
         doubts += slipped
@@ -4298,6 +4328,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
                             p.rewrite.append((i.id, t, answer(mine, result)))      # 式は同じで、もとの数だけが変わった
                             continue
                         why = ("式を変えた影響" if any(formula_of(ch[c][0]) or formula_of(ch[c][1]) for c in near) or names_ else
+                               "式は変えていないが、もとの値が変わって、符号か桁が変わった" if near and not calm and new == t and {c[0] for c in near} <= plain_only else
                                "行や値が増えた・消えた・文字になった影響。式の範囲から外れた行が無いかも見る" if near else "式は変わっていない。日付か、たどれない参照（INDIRECT など）の影響")
                         at = a1(was_at) + (f"（今は {a1(mine)}）" if mine != was_at else "")
                         if not countable(result) and not (parsed[2].startswith('"') and not countable(parsed[2].strip('"')) and result not in ERRORS and result != ""):
@@ -4921,6 +4952,8 @@ def read_pack(root: Path) -> None:
             print(f"注意: {pack.name} が壊れている。手元の履歴を使う", file=sys.stderr)
             return
         raise Stop(f"{pack.name} が壊れている（途中で切れたか、書き写された）。元のファイルを、ファイルごと置き直す") from e
+    if here.exists() and (mine := json.loads(here.read_text(encoding="utf-8"))["book"]) != state["book"]:
+        raise Stop(f"ここには {mine} の履歴があるのに、{pack.name} は別のブック（{state['book']}）のもの。1つのフォルダで管理するブックは1つなので、{state['book']} とその {pack.name} を、新しい別のフォルダに置いて始める")
     if here.exists():
         a, b = ([(v["n"], v["time"], v["message"]) for v in x["versions"]] for x in (json.loads(here.read_text(encoding="utf-8")), state))
         if len(b) <= len(a) and a[:len(b)] == b:
