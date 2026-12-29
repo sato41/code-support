@@ -2472,7 +2472,7 @@ def test_known_number_can_be_moved_far_or_given_up(proj, capsys):
     del wb["新表"]._cells[(50, 3)]
     wb["新表"]["A1"] = "=1+1"
     wb.save("book.xlsx")
-    assert h.main(["done", "消した"]) == 1 and h.main(["done", "消した", "--removed-ok", "もう要らない"]) == 0
+    assert h.main(["done", "消した"]) == 1 and h.main(["done", "消した", "--removed-ok", re.search(r'--removed-ok "([^"]+)"', capsys.readouterr().out)[1]]) == 0
     assert "新表!C50 =" not in Path("spec.md").read_text(encoding="utf-8")
 
 
@@ -2647,6 +2647,12 @@ SCENES = {
                    {"表!A1": "店", "表!B1": "1月", "表!C1": "2月", "表!D1": "3月", "表!E1": "計", **{f"表!A{r}": f"店{r}" for r in (2, 3, 4)}, **{f"表!{c}{r}": r * 10 for r in (2, 3, 4) for c in "BCD"}, **{f"表!E{r}": f"=SUM(B{r}:D{r})" for r in (2, 3, 4)},
                     "表!A5": "合計", **{f"表!{c}5": f"=SUM({c}2:{c}4)" for c in "BCDE"}}, "通る"),
     "式の列を丸ごと消す": (bill(ITEMS), "明細!D5", {k: v for k, v in bill(ITEMS).items() if k not in ("明細!D2", "明細!D3", "明細!D4")}, "直す"),
+    "未定の欄に数を入れる": ({"表!A1": "品", "表!B1": "額", "表!A2": "a", "表!B2": 10, "表!A3": "b", "表!B3": 20, "表!A4": "c", "表!B4": "未定", "表!A5": "合計", "表!B5": "=SUM(B2:B4)"}, "表!B5",
+                   {"表!A1": "品", "表!B1": "額", "表!A2": "a", "表!B2": 10, "表!A3": "b", "表!B3": 20, "表!A4": "c", "表!B4": 30, "表!A5": "合計", "表!B5": "=SUM(B2:B4)"}, "聞く"),
+    "横線の欄の片方を埋める": ({**bill(ITEMS), "明細!B3": "-", "明細!D4": "-", "明細!B5": "=SUM(B2:B4)", "明細!D3": 40}, "明細!D5",
+                    {**bill(ITEMS), "明細!B3": "-", "明細!D4": 90, "明細!B5": "=SUM(B2:B4)", "明細!D3": 40}, "聞く"),
+    "条件を何セルかで渡す集計": ({**{f"表!A{r}": "abcd"[r % 4] for r in range(2, 10)}, **{f"表!B{r}": r for r in range(2, 10)}, "表!E2": "a", "表!E3": "b", "計!A1": "合計", "計!B1": "=SUMPRODUCT(SUMIFS(表!B2:B9,表!A2:A9,表!E2:E3))"}, "計!B1",
+                     {**{f"表!A{r}": "abcd"[r % 4] for r in range(2, 11)}, **{f"表!B{r}": r for r in range(2, 11)}, "表!E2": "a", "表!E3": "b", "計!A1": "合計", "計!B1": "=SUMPRODUCT(SUMIFS(表!B2:B10,表!A2:A10,表!E2:E3))"}, "通る"),
     "例外の行の率をつぶす": ({**{f"計!A{r}": r * 100 for r in (2, 3, 4)}, "計!C2": "=A2*0.1", "計!C3": "=A3*0.1", "計!C4": "=A4*0.08", "計!C5": "=SUM(C2:C4)"}, "計!C5",
                  {**{f"計!A{r}": r * 100 for r in (2, 3, 4)}, "計!C2": "=A2*0.1", "計!C3": "=A3*0.1", "計!C4": "=A4*0.1", "計!C5": "=SUM(C2:C4)"}, "聞く"),
     "合計の行まで範囲を伸ばす": ({**{f"記録!B{r}": r * 10 for r in range(2, 9)}, "記録!B9": "=SUM(B2:B8)", "計!B1": "=SUM(記録!B2:B8)"}, "計!B1",
@@ -2684,7 +2690,7 @@ def test_everyday_scene(tmp_path, monkeypatch, capsys, name):
         old, new = h.Book(next(Path(".").glob("history_0001_*.xlsx"))), h.Book(Path("book.xlsx"))
         was = h.parse_ref(known, None)[:3]
         now = [h.read_test(t)[0][:3] for i in h.read_spec(tmp_path)[1] for t in i.tests]
-        assert len(now) == 1 and h.row_name(new, now[0]) == h.row_name(old, was) and h.head_name(new, now[0]) == h.head_name(old, was), now
+        assert len(now) == 1 and h.row_name(new, now[0]) == h.row_name(old, was) and (now[0][2] == was[2] or h.head_name(new, now[0]) == h.head_name(old, was)), now
 
 
 @needs_office
@@ -3001,3 +3007,154 @@ def test_date_typed_as_text_is_stopped(tmp_path, monkeypatch, capsys):
     assert h.main(["brief", "x"]) == 0
     write_book({**cells, "表!A4": "2026/2/5"})
     assert h.main(["done", "日付を直した"]) == 1 and "文字として入っている: 表!A4" in capsys.readouterr().out
+
+
+@needs_office
+def test_permission_for_one_thing_does_not_forget_a_known_number(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({**with_extras(ITEMS), "控え!A1": 1})
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "明細!D7"]) == 0
+    write_book({k: v for k, v in with_extras(ITEMS).items() if k not in ("明細!A7", "明細!D7")})
+    capsys.readouterr()
+    assert h.main(["done", "控えを消した", "--removed-ok", "控えのシートはもう要らない"]) == 1
+    out = capsys.readouterr().out
+    words = re.search(r'--removed-ok "([^"]*明細!D7[^"]*)"', out)[1]      # 画面の言葉を、そのまま使えば通る
+    assert h.main(["done", "控えと合計を消した", "--removed-ok", f"控えのシートはもう要らない。{words}"]) == 0, capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert out.index("忘れる") < out.index("残すファイル") and remembered() == []
+
+
+@needs_office
+def test_old_book_is_asked_even_when_only_the_look_was_lost(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    assert h.main(["brief", "x"]) == 0
+    old = Path("book.xlsx").read_bytes()
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"].column_dimensions["A"].width = 40
+    wb.save("book.xlsx")
+    assert h.main(["done", "列を広げた"]) == 0
+    Path("book.xlsx").write_bytes(old)
+    h.main(["log"])
+    edit_to = openpyxl.load_workbook("book.xlsx")
+    edit_to["明細"]["C2"] = 11
+    edit_to.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "価を直した"]) == 1
+    out = capsys.readouterr().out
+    assert "見た目" in out and h.main(["ok", *asked_cells(out)]) == 0
+
+
+def two_levels(groups, total="累計", forget=0):
+    """見出しが2段の表。groups は 上の段の名前と、もとの数。最後に累計の組。"""
+    import openpyxl.utils as u
+    out = {"表!A1": "部", "表!A18": "合計"}
+    names = [*groups, total]
+    for g, name in enumerate(names):
+        cols = [u.get_column_letter(2 + g * 2 + k) for k in (0, 1)]
+        out[f"表!{cols[0]}1"] = name
+        for k, c in enumerate(cols):
+            out[f"表!{c}2"] = ("予算", "実績")[k]
+            for r in range(3, 18):
+                out[f"表!A{r}"] = f"部{r}"
+                out[f"表!{c}{r}"] = groups[name] + r + k * 7 if name in groups else "=" + "+".join(f"{u.get_column_letter(2 + x * 2 + k)}{r}" for x in range(len(groups) - forget))
+            out[f"表!{c}18"] = f"=SUM({c}3:{c}17)"
+    return out
+
+
+@needs_office
+@pytest.mark.parametrize("forget", [0, 1])
+def test_total_under_two_header_rows_is_followed(tmp_path, monkeypatch, capsys, forget):
+    monkeypatch.chdir(tmp_path)
+    write_book(two_levels({"1月": 100, "2月": 200}))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "表!F18", "表!G18"]) == 0
+    write_book(two_levels({"1月": 100, "2月": 200, "3月": 80}, forget=forget))
+    capsys.readouterr()
+    code, out = h.main(["done", "3月を足した"]), capsys.readouterr().out
+    if code:
+        assert "失われた" not in out and "合計・累計・予算" in out, out
+        assert asked_cells(out) in (["表!H18", "表!I18"], ["表!I18", "表!H18"]) and h.main(["ok", *asked_cells(out)]) == 0
+    else:
+        assert not forget or "累計・予算）: 4,800（変わらない）" in out, out
+    assert [t.split(" = ")[0] for t in remembered()] == ["表!H18", "表!I18"]
+
+
+@needs_office
+def test_same_subtotal_names_are_followed_in_order(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def blocks(names):
+        out, r = {"表!A1": "部", "表!B1": "品", "表!C1": "額"}, 2
+        for name in names:
+            for k in range(3):
+                out.update({f"表!A{r + k}": name, f"表!B{r + k}": f"{name}{k}", f"表!C{r + k}": len(name) * 10 + k})
+            out.update({f"表!B{r + 3}": "小計", f"表!C{r + 3}": f"=SUM(C{r}:C{r + 2})"})
+            r += 5
+        return out
+    write_book(blocks(["東の", "西の店", "南の大店"]))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "表!C10", "表!C15"]) == 0
+    write_book(blocks(["東の", "北", "西の店", "南の大店"]))
+    assert h.main(["done", "北を足した"]) == 0, capsys.readouterr().out
+    assert remembered() == ["表!C15 = 93", "表!C20 = 123"]
+    assert h.main(["ok", "表!C20", "--from", "表!C16"]) == 0 and remembered() == ["表!C15 = 93", "表!C20 = 123"]      # もう移してある
+
+
+@needs_office
+def test_sheet_renamed_and_row_added_at_once(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(with_extras(ITEMS))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "明細!D5", "明細!D7"]) == 0
+    write_book({k.replace("明細", "内訳"): v for k, v in with_extras([*ITEMS, ("新", 1, 1)]).items()})
+    capsys.readouterr()
+    if h.main(["done", "名前を変えて1行足した"]):
+        assert h.main(["ok", *asked_cells(capsys.readouterr().out)]) == 0
+    assert remembered() == ["内訳!D6 = 141", "内訳!D8 = 155.1"]
+
+
+@needs_office
+def test_column_beside_another_table_does_not_ask_about_shifted_words(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def tables(more):
+        k = 1 if more else 0
+        left = ["品", "数", "価", *(["引"] if more else []), "額"]
+        cells = {f"表!{'ABCDE'[i]}1": v for i, v in enumerate(left)}
+        cells.update({f"表!{'FGH'[i + k]}1": v for i, v in enumerate(("材", "額"))})
+        for r in range(2, 12):
+            cells.update({f"表!A{r}": f"p{r}", f"表!B{r}": r, f"表!C{r}": 10, f"表!{'FGH'[k]}{r}": f"材{r}", f"表!{'FGH'[1 + k]}{r}": r * 5})
+            if more:
+                cells[f"表!D{r}"] = 1
+            cells[f"表!{'DE'[k]}{r}"] = f"=B{r}*C{r}" + (f"-D{r}" if more else "")
+        cells.update({"表!A12": "合計", f"表!{'DE'[k]}12": f"=SUM({'DE'[k]}2:{'DE'[k]}11)", f"表!{'GH'[k]}12": f"=SUM({'GH'[k]}2:{'GH'[k]}11)"})
+        return cells
+    write_book(tables(False))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "表!D12", "表!G12"]) == 0
+    write_book(tables(True))
+    capsys.readouterr()
+    assert h.main(["done", "値引きの列を足した"]) == 1
+    out = capsys.readouterr().out
+    assert "✕ " not in out and asked_cells(out) == ["表!E12"] and h.main(["ok", "表!E12"]) == 0, out
+    assert remembered() == ["表!E12 = 640", "表!H12 = 325"]
+
+
+@needs_office
+def test_only_one_of_two_tables_side_by_side_grows(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def tables(n, m):
+        cells = {"表!A1": "品", "表!B1": "数", "表!C1": "価", "表!D1": "額", "表!F1": "材", "表!G1": "数", "表!H1": "額"}
+        for r in range(2, n + 2):
+            cells.update({f"表!A{r}": f"p{r}", f"表!B{r}": r, f"表!C{r}": 10, f"表!D{r}": f"=B{r}*C{r}"})
+        for r in range(2, m + 2):
+            cells.update({f"表!F{r}": f"材{r}", f"表!G{r}": r, f"表!H{r}": f"=G{r}*5"})
+        return {**cells, f"表!A{n + 2}": "合計", f"表!D{n + 2}": f"=SUM(D2:D{n + 1})", f"表!F{m + 2}": "合計", f"表!H{m + 2}": f"=SUM(H2:H{m + 1})"}
+    write_book(tables(8, 8))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "表!D10", "表!H10"]) == 0
+    for n, m, want in ((9, 8, ["表!D11 = 540", "表!H10 = 220"]), (9, 7, ["表!D11 = 540", "表!H9 = 175"])):
+        write_book(tables(n, m))
+        capsys.readouterr()
+        if h.main(["done", f"{n}と{m}"]):
+            out = capsys.readouterr().out
+            assert "✕ " not in out.replace("✕ を直したら", ""), out
+            assert h.main(["ok", *asked_cells(out)]) == 0
+        assert remembered() == want
