@@ -41,7 +41,7 @@ run("brief", "頼まれたことをそのまま書く")
 ```
 **ファイルを渡し直すと、直したブックが前のものに戻る。** 直す・`done`・`ok` は、上のコードの最後の `run("brief", …)` を次に置き換え、1回の実行の中で続ける。終わったら、すぐ「残すファイル」を保存する。
 ```python
-if "注意: " in run("log"):      # 古いブックを渡していないかが出る
+if any(x.startswith("注意: ") for x in run("log").splitlines()):      # 古いブックを渡していないかが出る
     sys.exit("上の「注意」に従ってから直す。本人がわざとだと言ったら、この2行を消して続ける")
 sys.path.insert(0, "."); import excel_harness, openpyxl
 wb = openpyxl.load_workbook(BOOK)

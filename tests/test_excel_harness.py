@@ -5256,6 +5256,12 @@ def test_known_number_behind_a_new_function_stays_true_with_today(tmp_path, monk
         assert h.main(["done", f"メモ{k}"]) == 0, capsys.readouterr().out
         out = capsys.readouterr().out
         assert "605（変わらない）" in out, out
+    assert h.main(["restore", "3"]) == 0      # 戻しても、そのあとも、値は同じ
+    book = openpyxl.load_workbook("book.xlsx")
+    book["計"]["A6"] = "メモ"
+    book.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "戻したあとの直し"]) == 0 and "605（変わらない）" in (out := capsys.readouterr().out), out
 
 
 def by_month(kind, order=None):
@@ -5319,3 +5325,171 @@ def test_changed_known_numbers_come_first(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     assert h.main(["done", "直した"]) == 0
     assert "表!C17（n17・倍）: 170 → 180（" in (out := capsys.readouterr().out) and "ほか 4 個" in out, out
+
+
+def grouped_columns(path):
+    """Excel が書く形の、まとめた列の定義を付ける。"""
+    cols = b'<cols><col min="2" max="5" width="20" customWidth="1"/><col min="6" max="7" width="9" hidden="1" customWidth="1"/><col min="8" max="16384" width="5" customWidth="1"/></cols><sheetData>'
+    repack(path, lambda f: f.update({"xl/worksheets/sheet1.xml": re.sub(rb"<cols>.*?</cols>", b"", f["xl/worksheets/sheet1.xml"]).replace(b"<sheetData>", cols)}))
+
+
+def column_map(path):
+    """列 → (幅, 隠すか)。重なっていれば落ちる。"""
+    out = {}
+    for m in re.findall(r"<col [^>]*>", read_part(path, "xl/worksheets/sheet1.xml")):
+        x = dict(re.findall(r'(\w+)="([^"]*)"', m))
+        for k in range(int(x["min"]), int(x["max"]) + 1):
+            assert k not in out, m
+            out[k] = (float(x["width"]), x.get("hidden") == "1")
+    return out
+
+
+@needs_office
+def test_column_widths_do_not_overlap_after_an_edit(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    grouped_columns("book.xlsx")
+    set_app("book.xlsx", "Microsoft Excel")
+    assert h.main(["brief", "x"]) == 0
+    want = {**{k: (20, False) for k in range(2, 6)}, 6: (9, True), 7: (9, True), **{k: (5, False) for k in range(8, 16385)}}
+    wb = openpyxl.load_workbook("book.xlsx")
+    ws = wb["明細"]
+    assert [ws.column_dimensions[c].width for c in "BDEH"] == [20, 20, 20, 5]
+    ws["A6"] = "メモ"
+    wb.save("book.xlsx")
+    assert column_map("book.xlsx") == want
+    ws.column_dimensions["D"].width, ws.column_dimensions["G"].hidden, ws.column_dimensions["Z"].width = 15, False, 30
+    assert ws.column_dimensions["AB"].width      # 読んだだけ
+    wb.save("book.xlsx")
+    assert column_map("book.xlsx") == {**want, 4: (15, False), 7: (9, False), 26: (30, False)}
+    capsys.readouterr()
+    assert h.main(["done", "幅を直した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_locked_book_is_not_called_broken(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    assert h.main(["brief", "x"]) == 0
+    Path("book.xlsx").write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"0" * 5000)
+    for a in (["brief", "x"], ["done", "x"], ["restore", "1"]):
+        capsys.readouterr()
+        assert h.main(a) == 1
+        assert "保護を外して" in (err := capsys.readouterr().err) and "restore はしない" in err, err
+    assert Path("book.xlsx").stat().st_size == 5008
+
+
+@needs_office
+def test_copy_made_before_restore_stays_in_the_pack(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    assert h.main(["brief", "x"]) == 0
+    write_book({**bill(ITEMS), "明細!A9": "本人の入力"})
+    assert h.main(["restore", "1"]) == 0
+    n = next(v["n"] for v in h.Project(tmp_path).state["versions"] if "戻す前の控え" in v["message"])
+    for k in range(4):
+        write_book({**bill(ITEMS), "明細!A8": f"直し{k}"})
+        assert h.main(["done", f"直し{k}"]) == 0
+    new = tmp_path / "新"
+    new.mkdir()
+    for x in ("book.xlsx", "history_pack.txt"):
+        shutil.copy(x, new)
+    monkeypatch.chdir(new)
+    assert h.main(["restore", str(n)]) == 0 and openpyxl.load_workbook("book.xlsx")["明細"]["A9"].value == "本人の入力"
+
+
+@needs_office
+@pytest.mark.parametrize("hit", ["得意先", "日付", "空"])
+def test_cells_changed_by_accident_in_another_column_are_shown(tmp_path, monkeypatch, capsys, hit):
+    monkeypatch.chdir(tmp_path)
+    shops = ["東京", "大阪", "福岡"]
+    base = {**{f"受注!{c}1": v for c, v in zip("ABCDE", ["日付", "得意先", "支店", "数量", "備考"])}, **{f"受注!A{r}": datetime.date(2026, 4, r % 28 + 1) for r in range(2, 30)}, **{f"受注!B{r}": f"{'東京' if r == 21 else '第' + str(r)}商事" for r in range(2, 30)},
+            **{f"受注!C{r}": shops[r % 3] for r in range(2, 30)}, **{f"受注!D{r}": r for r in range(2, 30)}, "受注!A30": "計", "受注!D30": "=SUM(D2:D29)"}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0
+    if hit == "得意先":
+        now = {k: v.replace("東京", "関東") if isinstance(v, str) else v for k, v in base.items()}
+        want = "受注!B21"
+    else:
+        now = {**base, **{f"受注!E{r}": f"確認{r}" for r in range(2, 30)}, **({"受注!A17": datetime.date(2026, 5, 9)} if hit == "日付" else {"受注!C17": None})}
+        want = "受注!A17" if hit == "日付" else "受注!C17"
+    write_book({k: v for k, v in now.items() if v is not None})
+    capsys.readouterr()
+    assert h.main(["done", "まとめて直した"]) == 0, capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"  {want}" in out and "同じ列に、同じ変わり方がほか" in out and "diff 1 --all" in out, out
+
+
+@needs_office
+def test_look_lost_all_at_once_is_noticed(tmp_path, monkeypatch, capsys):
+    from openpyxl.styles import Border, Font, Side
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    ws = wb["明細"]
+    for c in "ABCD":
+        ws[f"{c}1"].font = Font(bold=True)
+        ws[f"{c}2"].font = Font(color="FFFF0000")
+        ws[f"{c}3"].border = Border(bottom=Side(style="thin"))
+    ws.page_setup.orientation = "landscape"
+    ws.column_dimensions["B"].width, ws.column_dimensions["D"].width = 30, 4
+    wb.save("book.xlsx")
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    ws = wb["明細"]
+    for r in ws.iter_rows():
+        for c in r:
+            c.font, c.border = Font(name="メイリオ", size=10), Border()
+    ws.page_setup.orientation = None
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "字体をそろえた"]) == 0
+    out = capsys.readouterr().out
+    assert all(x in out for x in ("太字のセルが 4→0", "色の付いた文字のセルが 4→0", "罫線のセルが 4→0", "印刷の設定")), out
+
+
+@needs_office
+def test_column_widths_left_at_the_old_place_are_noticed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def make_(gap, widths):
+        cols = list("ABCDE") if not gap else list("ABDEF")
+        write_book({**{f"表!{c}1": v for c, v in zip(cols, ["名", "住所", "電話", "数", "備考"])}, **{f"表!{c}{r}": v for r in range(2, 6) for c, v in zip(cols, [f"n{r}", f"住所{r}", f"0{r}-1", r * 9, f"b{r}"])}, **({"表!C1": "区分", **{f"表!C{r}": f"k{r}" for r in range(2, 6)}} if gap else {})})
+        wb = openpyxl.load_workbook("book.xlsx")
+        for c, w in widths.items():
+            wb["表"].column_dimensions[c].width = w
+        wb.save("book.xlsx")
+    make_(False, {"B": 30, "C": 14, "E": 40})
+    assert h.main(["brief", "x"]) == 0
+    make_(True, {"B": 30, "C": 14, "E": 40})
+    capsys.readouterr()
+    assert h.main(["done", "区分の列を足した"]) == 0 and "幅が元の番地に残っている（" in (out := capsys.readouterr().out), out
+    assert h.main(["restore", "1"]) == 0
+    make_(True, {"B": 30, "C": 9, "D": 14, "F": 40})
+    capsys.readouterr()
+    assert h.main(["done", "区分の列を足した"]) == 0 and "幅が" not in (out := capsys.readouterr().out), out
+
+
+@needs_office
+def test_name_and_number_edited_together_are_not_asked(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    base = {"見積!A1": "見積書", "見積!A2": "あさひ 御中", **{f"見積!{c}3": v for c, v in zip("ABCD", ["品", "数", "値", "計"])}, **{f"見積!A{r}": f"品{r}" for r in (4, 5)}, "見積!B4": 6, "見積!B5": 2, "見積!C4": 100, "見積!C5": 50, "見積!D4": "=B4*C4", "見積!D5": "=B5*C5", "見積!A6": "合計", "見積!D6": "=SUM(D4:D5)"}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "見積!D6"]) == 0
+    write_book({**base, "見積!A2": "あおい 御中", "見積!B4": 7})
+    assert h.main(["done", "宛名と数を直した"]) == 0, capsys.readouterr().out
+    write_book({**base, "見積!A2": "あおい 御中", "見積!B4": 7, "見積!A5": "別の品", "見積!C5": 60})
+    assert h.main(["done", "品と値を直した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_ratio_and_difference_columns_are_not_asked(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    base = {"表!A1": "月", "表!B1": "数", "表!C1": "額", **{f"表!A{r}": f"{r}月" for r in range(2, 8)}, **{f"表!B{r}": r * 3 for r in range(2, 8)}, **{f"表!C{r}": r * r * 10 for r in range(2, 8)}, "表!A8": "計", "表!B8": "=SUM(B2:B7)", "表!C8": "=SUM(C2:C7)"}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0
+    now = {**base, "表!D1": "平均", **{f"表!D{r}": f"=C{r}/B{r}" for r in range(2, 8)}}
+    write_book(now)
+    assert h.main(["done", "平均の列を足した"]) == 0, capsys.readouterr().out
+    write_book({**now, "表!E1": "前月差", **{f"表!E{r}": f"=C{r}-C{r - 1}" for r in range(3, 8)}})
+    assert h.main(["done", "前月差の列を足した"]) == 0, capsys.readouterr().out

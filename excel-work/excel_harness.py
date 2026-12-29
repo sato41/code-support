@@ -71,6 +71,7 @@ try:
     from openpyxl.packaging.relationship import Relationship
     from openpyxl.workbook._writer import WorkbookWriter
     from openpyxl.worksheet._reader import WorksheetReader, WorkSheetParser
+    from openpyxl.worksheet.dimensions import ColumnDimension, DimensionHolder
     from openpyxl.worksheet.datavalidation import DataValidation, DataValidationList
     from openpyxl.worksheet.table import TableColumn
     from openpyxl.formatting.formatting import ConditionalFormatting
@@ -455,7 +456,41 @@ def write_rels(self, inner=WorkbookWriter.write_rels):
     return inner(self)
 
 
+def bind_columns(self, inner=WorksheetReader.bind_col_dimensions):
+    """Excel は同じ幅の隣り合う列を1つにまとめて書く。まとめたままだと、中の1列だけ直したときに定義が重なるので、1列ずつに分けて読む。"""
+    inner(self)
+    dims, last = self.ws.column_dimensions, min(max((k for _, k in self.ws._cells), default=1), 500) + 5
+    for d in [d for d in dims.values() if d.min and d.max and d.max > d.min]:
+        for k in range(d.min, max(d.min, min(d.max, last)) + 1):
+            to = d.max if k == max(d.min, last) else k      # 使っていない先の列は、まとめたまま
+            new = ColumnDimension(self.ws, index=get_column_letter(k), width=d.width, bestFit=d.bestFit, hidden=d.hidden, outlineLevel=d.outlineLevel, collapsed=d.collapsed, min=k, max=to)
+            new._style = copy.copy(d._style)
+            dims[new.index] = new
+
+
+def write_columns(self, inner=DimensionHolder.to_tree):
+    """列の定義が重なっていれば、狭いほう（あとから直した1列）を残して、重ならないように書く。"""
+    for d in self.values():
+        d.reindex()
+    dims = sorted(self.values(), key=lambda d: (d.min, d.max))
+    if all(a.max < b.min for a, b in zip(dims, dims[1:])):
+        return inner(self)
+    owner: dict[int, object] = {}
+    for d in sorted(dims, key=lambda d: d.min - d.max):      # 広いものから置き、狭いもので上書きする
+        plain_one = d.width == 13 and not d.hidden and not d.outlineLevel and not d.has_style      # 読んだだけで作られた、既定の列
+        owner.update({k: d for k in range(d.min, d.max + 1) if not (plain_one and k in owner)})
+    el, cols = Element("cols"), sorted(owner)
+    start = 0
+    for x in range(1, len(cols) + 1):
+        if x == len(cols) or cols[x] != cols[x - 1] + 1 or owner[cols[x]] is not owner[cols[start]]:
+            el.append(Element("col", **{**dict(owner[cols[start]]), "min": str(cols[start]), "max": str(cols[x - 1])}))
+            start = x
+    self.max_outline = max(d.outlineLevel for d in dims)
+    return el
+
+
 # このファイルを import したコードでも効く
+WorksheetReader.bind_col_dimensions, DimensionHolder.to_tree = bind_columns, write_columns
 WorksheetReader.bind_merged_cells, WorksheetReader.bind_hyperlinks, Worksheet.unmerge_cells = bind_merged_cells, bind_hyperlinks, unmerge_cells
 openpyxl.reader.excel.read_rich_text = read_rich_text
 WorkSheetParser.parse_extensions = parse_extensions
@@ -597,7 +632,7 @@ class Book:
         try:
             wb = openpyxl.load_workbook(path)
         except Exception as e:
-            raise Stop(f"{path.name} を開けない: {e}") from e
+            raise Stop(locked(path) or f"{path.name} を開けない: {e}") from e
         self.sheets = wb.sheetnames
         self.hidden = [ws.title for ws in wb._sheets if ws.sheet_state != "visible"]
         self.layout: list[tuple[Box, str]] = []      # 結合・条件付き書式・グラフの場所
@@ -627,6 +662,7 @@ class Book:
         self.rules: dict[tuple, str] = {}      # (シート, 範囲) → 入力規則の中身
         self.rule_formulas: dict[tuple, list[str]] = {}
         self.names: dict[tuple, str] = {(None, k.lower()): same(v.attr_text) for k, v in wb.defined_names.items()}
+        looks_of: dict[tuple, list[str]] = {}
         for ws in wb.worksheets:
             fills = {k: x.fgColor.rgb if isinstance(x.fgColor.rgb, str) else f"{x.fgColor.type}{x.fgColor.theme}" for k, x in enumerate(wb._fills) if getattr(x, "fill_type", None) == "solid"}
             for (r, col), c in ws._cells.items():
@@ -635,13 +671,23 @@ class Book:
                     self.marks[(ws.title, r, col)] = f"{fills.get(c._style.fillId, '')}/{note}"
                 if c._hyperlink:
                     self.links[(ws.title, r, col)] = c._hyperlink.target or f"#{c._hyperlink.location}"
+            looks: collections.Counter = collections.Counter()
+            for c in ws._cells.values():
+                key = (c._style.fontId, c._style.borderId, c._style.alignmentId)
+                if key not in looks_of:
+                    font, edge = c.font, c.border
+                    color = font.color.rgb if font.color is not None and font.color.type == "rgb" else font.color.theme if font.color is not None and font.color.type == "theme" else None
+                    looks_of[key] = [n for n, on in (("太字", font.b), ("色の付いた文字", color not in (None, 1, "FF000000", "00000000")), ("罫線", any(x is not None and x.style for x in (edge.left, edge.right, edge.top, edge.bottom))),
+                                                     ("折り返し", c.alignment.wrap_text)) if on]
+                looks.update(looks_of[key])
+            paper = [x for x in (ws.page_setup.orientation if ws.page_setup.orientation == "landscape" else "", *(p_.text for h_ in (ws.oddHeader, ws.oddFooter) for p_ in (h_.left, h_.center, h_.right))) if x]
             hidden = {k for x in ws.column_dimensions.values() if x.hidden for k in range(x.min or column_index_from_string(x.index), (x.max or column_index_from_string(x.index)) + 1) if k < 200}
             unseen = {r for r, d in ws.row_dimensions.items() if d.hidden}
             named: dict[int, tuple[int, str]] = {}      # 隠した行 → いちばん左の文字
             for (r, k), c in ws._cells.items():
                 if r in unseen and isinstance(c.value, str) and not c.value.startswith("=") and (r not in named or k < named[r][0]):
                     named[r] = (k, c.value)
-            self.views[ws.title] = {"rows": sorted(short(x, 20) for _, x in named.values()), "freeze": ws.freeze_panes, "widths": [k for k, x in ws.column_dimensions.items() if x.customWidth or x.width != 13],
+            self.views[ws.title] = {"rows": sorted(short(x, 20) for _, x in named.values()), "freeze": ws.freeze_panes, "widths": {k: x.width for k, x in ws.column_dimensions.items() if x.width != 13}, "looks": looks, "size": len(ws._cells), "paper": paper,
                                     "hidden": {str(ws._cells[next(r for r in range(1, 6) if (r, k) in ws._cells and ws._cells[r, k].value is not None), k].value) for k in hidden if any((r, k) in ws._cells and ws._cells[r, k].value is not None for r in range(1, 6))}}
             for (r, col), c in ws._cells.items():      # iter_rows は、離れた所に書式だけのセルがあると、間の空のセルを全部作って止まる
                 if isinstance(c.value, Kept):
@@ -1050,13 +1096,24 @@ def drawings(z: zipfile.ZipFile) -> dict[str, tuple[str, str | None]]:
     return out
 
 
+def locked(path: Path) -> str:
+    """パスワードや社内の保護で暗号化されたブックなら、その案内。"""
+    try:
+        with open(path, "rb") as f_:
+            if f_.read(8) != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+                return ""
+    except OSError:
+        return ""
+    return f"{path.name} は、パスワードか社内の保護が付いているか、古い形式（.xls）なので、ここでは開けない。壊れてはいない。本人に、Excel で保護を外して .xlsx で保存してもらい、渡し直す（restore はしない。本人が入れた分が消える）"
+
+
 def by_openpyxl(path: Path) -> bool:
     """openpyxl（AI の直し）で保存したブックか。"""
     try:
         with zipfile.ZipFile(path) as z:
             return "docProps/app.xml" in z.namelist() and b"penpyxl" in z.read("docProps/app.xml")
     except zipfile.BadZipFile:
-        raise Stop(f"{path.name} が壊れていて開けない。前の版に戻すなら restore") from None
+        raise Stop(locked(path) or f"{path.name} が壊れていて開けない。前の版に戻すなら restore") from None
 
 
 EXTRA = re.compile(rb'<ext\b[^>]*uri="\{05C60535-1F16-4FD2-B633-F4F36F0B64E0\}"[^>]*>.*?</ext>', re.S | re.I)
@@ -2560,7 +2617,7 @@ def lost_rows(old: Book, new: Book, ch: dict[Cell, tuple]) -> list[str]:
     return out
 
 
-def looks_changed(old: Book, new: Book) -> list[str]:
+def looks_changed(old: Book, new: Book, ch: dict[Cell, tuple]) -> list[str]:
     """シートを作り直したときなどに、見た目がまとめて消えたもの。"""
     out = []
     for s in old.sheets:
@@ -2572,8 +2629,20 @@ def looks_changed(old: Book, new: Book) -> list[str]:
         p, q = old.views.get(s, {}), new.views.get(s, {})
         if p.get("freeze") and not q.get("freeze"):
             out.append(f"{s}: 枠の固定（{p['freeze']}）が消えた")
-        if len(p.get("widths", ())) >= 3 and not q.get("widths"):
+        w, v = p.get("widths") or {}, q.get("widths") or {}
+        if w and not v:
             out.append(f"{s}: 列の幅が全部もとに戻った")
+        elif w and s in {c[0] for c in ch}:
+            at = lambda x, k: x.get(get_column_letter(k), 9)
+            left = [to for k, to in lined_up(old, new, s)[1].items() if to != k and at(v, to) == at(w, to) and abs(at(v, to) - at(w, k)) >= 3]
+            if left:
+                out.append(f"{s}: 列を動かしたのに、幅が元の番地に残っている（{'・'.join(get_column_letter(k) for k in sorted(left)[:5])} 列）")
+        share = min(1, q.get("size", 0) / max(1, p.get("size", 0)))
+        for k, n in (p.get("looks") or {}).items():
+            if n >= 3 and (m := (q.get("looks") or {}).get(k, 0)) * 2 < n * share:
+                out.append(f"{s}: {k}のセルが {n}→{m} に減った")
+        if p.get("paper") and not q.get("paper"):
+            out.append(f"{s}: 印刷の設定（横向き・ヘッダー・フッター）が消えた")
         if p.get("hidden") and p["hidden"] != q.get("hidden"):
             out.append(f"{s}: 隠した列が、{'・'.join(sorted(p['hidden']))} から {'・'.join(sorted(q.get('hidden') or [])) or 'なし'} に変わった")
         if p.get("rows") and p["rows"] != q.get("rows"):
@@ -2632,7 +2701,7 @@ def left_empty(old: Book, new: Book, ch: dict[Cell, tuple]) -> list[tuple[list[C
                     continue
                 own = [(q[0], q[1], q[2] + 1, q[3], q[4] + 1) for q in new.refs(near[0])[0] if q[0] == s and q[2] == q[4] == k - 1]
                 mine = [new.formulas[x] for x in new.pick([(s, max(1, r - 60), k, r, k)]) if x in new.formulas]
-                if mine and all(re.search(r'"[^"]+"|RANK', f, re.I) for f in mine):      # 判定や順位の列には、合計は要らない
+                if mine and (all(re.search(r'"[^"]+"|RANK', f, re.I) for f in mine) or all("/" in f for f in mine)):      # 判定・順位・割合の列には、合計は要らない
                     continue
                 if own and any(is_number(new.cells.get(c)) or c in new.formulas for c in new.pick_some(own, 5)):
                     out.append(([near[0]], f"足した列の {a1(here)}{label(new, here)} が空。左の {a1(near[0])} には {short(new.formulas[near[0]], 40)} がある。入れ忘れでないか"))
@@ -2764,6 +2833,8 @@ def stops_short(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Ce
         for r, to in ((max(rows), 1), (min(rows), -1)):
             own = [b[:3] for b in new.refs((s, r, k))[0] if b[1:3] == b[3:5] and b[0] == s and b[1] == r]
             n = r + to
+            if to < 0 and any(b[1:3] == b[3:5] and b[0] == s and b[1] == r - 1 and not is_number(new.cells.get((s, n - 1, b[2]))) and (s, n - 1, b[2]) not in new.formulas for b in new.refs((s, r, k))[0]):      # 前日差など。初めの行には、前の行が無い
+                continue
             while own and n > 0 and (s, n, k) not in new.cells and all(kind((s, n, q[2])) == kind(q) and kind(q) for q in own) and "文字" not in {kind(q) for q in own} and not TOTAL.search(row_name(new, (s, n, k))):
                 miss.append((s, n, k))
                 n += to
@@ -3026,11 +3097,21 @@ def show_changes(ch: dict[Cell, tuple], limit: int, book: Book | None = None, si
         fa, fb = formula_of(a), formula_of(b)
         return (pattern(fa, c[1], c[2]) if fa else a if a is None else "値",
                 pattern(fb, c[1], c[2]) if fb else b if b is None else "値", bool(fa or fb) or c)
-    rows = [f"{box_text(b)}{f'（{len(m)}セル）' if len(m) > 1 else label(book, m[0]) if book else ''}: {two(*ch[m[0]])}"
-            for b, m in groups(ch, kind)]
-    if len(rows) > limit + 2:
-        rows = [*rows[:limit - 2], f"…ほか {len(rows) - limit} か所（diff {since}--all で全部）", rows[(limit - 2 + len(rows)) // 2], rows[-1]]
-    return rows
+    found = [(m, f"{box_text(b)}{f'（{len(m)}セル）' if len(m) > 1 else label(book, m[0]) if book else ''}: {two(*ch[m[0]])}") for b, m in groups(ch, kind)]
+    if len(found) <= limit + 2:
+        return [x for _, x in found]
+    lots: dict[tuple, list[str]] = collections.defaultdict(list)      # 省くときも、どの列がどう変わったかは、必ず1つずつ見せる（巻き添えで変わったセルを隠さない）
+    for m, x in found:
+        a, b = ch[m[0]]
+        lots[m[0][0], m[0][2], "式" if formula_of(a) or formula_of(b) else way(a, b)].append(x)
+    room = max(limit + 6, 14)
+    few = sorted(lots, key=lambda k: len(lots[k]))[:room] if len(lots) > room else list(lots)      # 多すぎるときは、数の少ないものを先に残す
+    rows = []
+    for k in (k for k in lots if k in set(few)):
+        n = 2 if len(lots[k]) == 2 and len(lots) * 2 <= room else 1
+        rows += [*lots[k][:n - 1], lots[k][n - 1] + (f"  …同じ列に、同じ変わり方がほか {len(lots[k]) - n} か所（{lots[k][-1].split(":")[0].split("（")[0]} まで）" if len(lots[k]) > n else "")]
+    left = sum(len(lots[k]) for k in lots.keys() - set(few))
+    return [*rows, (f"…ほか {left} か所。" if left else "") + f"全部は diff {since}--all"]
 
 
 # ---- 影響と点検 ---------------------------------------------------------------
@@ -3699,6 +3780,11 @@ def finish_restored(p: Project, book: Book, back: dict, message: str) -> int:
     """前の版に戻したものを、そのまま新しい版にする（その版のときに点検を通っているので、点検はくり返さない）。"""
     _, items = read_spec(p.root)
     p.vals = p.values(book)[0] if book.formulas else None
+    if p.vals is not None and (kept := p.results()):      # ここでは計算できない式は、戻しても変わらない所なら、残してある結果のまま
+        cannot = unknown_to_office(book) | {c for c in book.formulas if isinstance(p.vals.get(c), str) and p.vals[c] in ERRORS}
+        if cannot:
+            ch_ = set(changes(p.base_book, book))
+            p.vals.update({c: kept[c] for c in cannot - ch_ - set(book.dependents(ch_)) if c in kept})
     last = next(v["n"] for v in reversed(p.state["versions"]) if v["kind"] != WIP)
     have = {read_test(t)[0][:3] for i in items for t in i.tests if read_test(t)}
     lost = []      # 戻す前に覚えていた数字は、戻した中身でも合っていれば引き継ぐ
@@ -4432,7 +4518,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             ng.append(f"数や日付が、文字として入っている: {some(wrong)}（例: {short(book.cells[wrong[0]], 20)}）。合計などに入らないので、数か日付で入れ直す（「円」などは表示形式で付ける）")
         if bad_size := [c for c in book.formulas if c in ch and uneven(book, c)]:
             ng.append(f"SUMIFS などで、範囲の大きさがそろっていない: {some(bad_size)}。Excel ではエラーになる（IFERROR で隠れる）。同じ行数にそろえる")
-        for text in reversed(links_off(old, book) + lost_rows(old, book, ch) + odd_changes(old, book, ch, gone) + looks_changed(old, book) + bare_copies(old, book)):
+        for text in reversed(links_off(old, book) + lost_rows(old, book, ch) + odd_changes(old, book, ch, gone) + looks_changed(old, book, ch) + bare_copies(old, book)):
             warn.insert(0, text)
         slipped, grown = not_followed(old, book, ch)
         doubts += slipped
@@ -4589,6 +4675,8 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
                 """直接入れたセルが、同じ番地で、同じ種類の別の値になっただけか（数→数、時刻→時刻、「未着手」→「完了」のように列にもうある言葉）。"""
                 a, b = old.cells.get(c), book.cells.get(c)
                 if formula_of(a) or formula_of(b) or a == b:
+                    return True
+                if isinstance(a, str) and isinstance(b, str) and a and b and not countable(a) and not countable(b) and c not in used_:      # 宛名や品名を書き換えただけ
                     return True
                 if countable(a) and countable(b) or all(isinstance(x, str) and re.match(r"(?:\d+ days?, )?\d+:\d\d:\d\d", x) for x in (a, b)):
                     return isinstance(a, str) == isinstance(b, str)
@@ -5212,6 +5300,7 @@ def write_pack(root: Path) -> Path | None:
             if len(books) > PACK_LAST:
                 break
             keep.add(v["n"])
+    keep |= {v["n"] for v in [v for v in got["versions"] if v["message"].endswith("に戻す前の控え")][-1:]}
     files, data = {}, {}
     for x in sorted(root.glob(f"{HISTORY}_*")):
         name = x.name[len(HISTORY) + 1:]
@@ -5465,6 +5554,8 @@ def command(a: argparse.Namespace) -> int:
         v = p.version(a.version)
         if gone := [n for n in v["files"] if not p.stored(v["n"], n).exists()]:
             raise Stop(f"版 {v['n']} の {'、'.join(gone)} の写しが無いので、戻せない（.py を保存できない環境で消えた可能性がある）")
+        if p.book_path.exists() and (why := locked(p.book_path)):
+            raise Stop(why + "。それでも戻すなら、このブックを別の名前にして残してから")
         known = {(n, sha) for x in p.state["versions"] for n, sha in x["files"].items()}
         risk = [n for n in {*p.tracked(), *v["files"]} if (root / n).exists() and (n, digest((root / n).read_bytes())) not in known]
         kept = p.keep(sorted({*p.tracked(), *risk})) if risk or p.dirty() else None
