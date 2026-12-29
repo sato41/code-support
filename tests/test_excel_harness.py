@@ -1,4 +1,5 @@
 """excel_harness.py のテスト。小さなブックを実際に作り、コマンドと同じ入口から動かす。"""
+import datetime
 import html
 import re
 import shutil
@@ -4399,7 +4400,7 @@ def test_ranges_that_do_not_reach_rows_added_at_the_end(tmp_path, monkeypatch, c
     capsys.readouterr()
     h.main(["done", "月を足した"])
     out = capsys.readouterr().out
-    line = next(x for x in out.splitlines() if "足した行に、範囲が届いていない" in x)
+    line = next(x for x in out.splitlines() if "足した行や列に、範囲が届いていない" in x)
     assert all(k in line for k in ("グラフ", "条件付き書式", "入力規則", "印刷範囲", "テーブル")), out
     make_(6 + n, 6 + n)
     capsys.readouterr()
@@ -4775,6 +4776,7 @@ def test_copied_month_sheet_without_its_lists_is_noticed(tmp_path, monkeypatch, 
     wb = openpyxl.Workbook()
     wb.active.title = "1月"
     dress(month(wb, "1月"))
+    wb["1月"].freeze_panes, wb["1月"].print_area = "A2", "A1:B5"
     wb.save("book.xlsx")
     assert h.main(["brief", "x"]) == 0
     wb = openpyxl.load_workbook("book.xlsx")
@@ -4783,7 +4785,7 @@ def test_copied_month_sheet_without_its_lists_is_noticed(tmp_path, monkeypatch, 
     capsys.readouterr()
     assert h.main(["done", "2月を足した"]) == 0
     out = capsys.readouterr().out
-    assert "足したシート「2月」に、同じ作りの「1月」にある入力規則・条件付き書式が無い" in out, out
+    assert "足したシート「2月」に、同じ作りの「1月」にある入力規則・条件付き書式・枠の固定・印刷範囲が無い" in out, out
     dress(openpyxl.load_workbook("book.xlsx")["2月"])
     wb = openpyxl.load_workbook("book.xlsx")
     dress(wb["2月"])
@@ -5047,3 +5049,193 @@ def test_totals_side_by_side_are_not_mixed_up_when_columns_are_added(tmp_path, m
     write_book(stock(1))
     capsys.readouterr()
     assert h.main(["done", "棚の列を足した"]) == 0, capsys.readouterr().out
+
+
+PEOPLE = [("青木", "aoki@example.com"), ("石田", "ishida@example.com"), ("上野", "ueno@example.com"), ("江口", "eguchi@example.com")]
+
+
+def members(rows=PEOPLE, links=True):
+    write_book({"名簿!A1": "名", "名簿!B1": "メール", **{f"名簿!A{r}": n for r, (n, _) in enumerate(rows, 2)}, **{f"名簿!B{r}": m for r, (_, m) in enumerate(rows, 2)}})
+    if links:
+        wb = openpyxl.load_workbook("book.xlsx")
+        for r, (_, m) in enumerate(rows, 2):
+            wb["名簿"][f"B{r}"].hyperlink = f"mailto:{m}"
+        wb.save("book.xlsx")
+
+
+def link_map():
+    return {c.value: c.hyperlink.target for r in openpyxl.load_workbook("book.xlsx")["名簿"] for c in r if c.hyperlink}
+
+
+@needs_office
+def test_links_move_with_inserted_and_deleted_rows(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    members()
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["名簿"].insert_rows(3)
+    wb["名簿"]["A3"], wb["名簿"]["B3"] = "新井", "arai@example.com"
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "1人足した"]) == 0 and "リンクが" not in (out := capsys.readouterr().out), out
+    assert link_map() == {m: f"mailto:{m}" for _, m in PEOPLE}
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["名簿"].delete_rows(2)
+    wb.save("book.xlsx")
+    h.main(["done", "1人消した"])
+    assert link_map() == {m: f"mailto:{m}" for _, m in PEOPLE[1:]}
+
+
+@needs_office
+def test_links_left_behind_are_noticed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    members()
+    assert h.main(["brief", "x"]) == 0
+
+    def edit(message, change):
+        wb = openpyxl.load_workbook("book.xlsx")
+        change(wb["名簿"])
+        wb.save("book.xlsx")
+        capsys.readouterr()
+        h.main(["done", message])
+        return capsys.readouterr().out
+
+    def rows(ws, people):
+        for r, (n, m) in enumerate(people, 2):
+            ws[f"A{r}"], ws[f"B{r}"] = n, m
+    out = edit("逆に並べた", lambda ws: rows(ws, PEOPLE[::-1]))
+    assert "リンクが、別の行の行き先になっている: 名簿!B2" in out and "→ mailto:aoki@example.com" in out, out
+    assert h.main(["restore", "1"]) == 0
+    out = edit("石田の宛先を直した", lambda ws: ws.__setitem__("B3", "ishida2@example.com"))
+    assert "文字は変えたのに、リンクの行き先が前のまま: 名簿!B3" in out, out
+    members(links=False)
+    capsys.readouterr()
+    h.main(["done", "作り直した"])
+    assert "リンクが無くなった: 名簿!B2" in (out := capsys.readouterr().out), out
+
+
+@needs_office
+def test_hidden_row_that_became_visible_is_noticed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def make_(items, hide):
+        write_book(bill(items))
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["明細"].row_dimensions[hide].hidden = True
+        wb.save("book.xlsx")
+    items = [(f"品{k}", k, 10) for k in range(1, 6)]
+    make_(items, 5)
+    assert h.main(["brief", "x"]) == 0
+    make_([items[0], ("新", 1, 1), *items[1:]], 5)
+    capsys.readouterr()
+    assert h.main(["done", "足した"]) == 0
+    assert "隠していた行「品4」が、見えるようになった（代わりに「品3」が隠れた）" in (out := capsys.readouterr().out), out
+    make_([items[0], ("新", 1, 1), *items[1:]], 6)
+    capsys.readouterr()
+    assert h.main(["done", "隠し直した"]) == 0
+
+
+@needs_office
+def test_untouched_formula_that_only_fails_here_does_not_stop_other_edits(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({**bill(ITEMS), "控え!A1": "端末の値", "控え!B1": "=MYADDIN(1)", "控え!A2": "倍", "控え!B2": "=B1*2"})
+    real = h.values
+    monkeypatch.setattr(h, "values", lambda *a, **k: ((lambda v, how: ({**v, ("控え", 1, 2): 7, ("控え", 2, 2): 14}, how) if v else (v, how))(*real(*a, **k))))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "控え!B2"]) == 0
+    monkeypatch.setattr(h, "values", real)
+    write_book({**bill(ITEMS), "控え!A1": "端末の値", "控え!B1": "=MYADDIN(1)", "控え!A2": "倍", "控え!B2": "=B1*2", "明細!A1": "品名"})
+    capsys.readouterr()
+    assert h.main(["done", "見出しを直した"]) == 0, capsys.readouterr().out
+    assert "ここではエラーになるが、直しの影響を受けない式 2 個" in capsys.readouterr().out
+
+
+@needs_office
+def test_merging_cells_with_borders_can_be_saved(tmp_path, monkeypatch, capsys):
+    from openpyxl.styles import Border, Side
+    monkeypatch.chdir(tmp_path)
+    members()
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    ws = wb["名簿"]
+    ws["D1"] = "題"
+    for c in "DEF":
+        ws[f"{c}1"].border = Border(bottom=Side(style="thin"))
+    ws.merge_cells("D1:F1")
+    wb.save("book.xlsx")
+    assert h.main(["done", "題を足して結合した"]) == 0, capsys.readouterr().out
+    assert link_map() == {m: f"mailto:{m}" for _, m in PEOPLE}
+
+
+@needs_office
+def test_column_left_out_of_a_sort_is_asked_even_when_names_repeat(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    shops, who = ["東", "西", "南"], ["佐藤", "鈴木", "高橋", "田中"]
+    lines = [(f"2026-04-{k:02}", shops[k * 2 % 3], k * 3 % 11 + 1, 100 + k % 4 * 10, who[k * 5 % 4 if k % 3 else k % 2]) for k in range(1, 13)]
+
+    def make_(rows, people):
+        write_book({**{f"表!{c}1": v for c, v in zip("ABCDEF", ["日付", "店", "数量", "値", "計", "担当"])}, **{f"表!{c}{r}": v for r, x in enumerate(rows, 2) for c, v in zip("ABCD", x)},
+                    **{f"表!E{r}": f"=C{r}*D{r}" for r in range(2, 14)}, **{f"表!F{r}": x for r, x in enumerate(people, 2)}, "表!A14": "計", "表!E14": "=SUM(E2:E13)"})
+    make_(lines, [x[4] for x in lines])
+    assert h.main(["brief", "x"]) == 0
+    order = sorted(lines, key=lambda x: x[1])
+    make_(order, [x[4] for x in lines])
+    capsys.readouterr()
+    assert h.main(["done", "店の順にした"]) == 1 and "F 列（担当）は元の順のまま" in (out := capsys.readouterr().out), out
+    make_(order, [x[4] for x in order])
+    assert h.main(["done", "店の順にした"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+@pytest.mark.parametrize("kind", ["印刷範囲", "テーブル"])
+def test_new_column_outside_the_print_area_or_table_is_noticed(tmp_path, monkeypatch, capsys, kind):
+    from openpyxl.worksheet.table import Table
+    monkeypatch.chdir(tmp_path)
+
+    def make_(wide, last):
+        write_book({**{f"表!{c}{r}": v for r, x in enumerate([["品", "数", "値"], ["a", 1, 10], ["b", 2, 20], ["c", 3, 30]], 1) for c, v in zip("ABC", x)}, **({"表!D1": "割増", **{f"表!D{r}": f"=C{r}*0.1" for r in (2, 3, 4)}} if wide else {})})
+        wb = openpyxl.load_workbook("book.xlsx")
+        if kind == "印刷範囲":
+            wb["表"].print_area = f"A1:{last}4"
+        else:
+            wb["表"].add_table(Table(displayName="一覧", ref=f"A1:{last}4"))
+        wb.save("book.xlsx")
+    make_(False, "C")
+    assert h.main(["brief", "x"]) == 0
+    make_(True, "C")
+    capsys.readouterr()
+    assert h.main(["done", "割増の列を足した"]) == 0
+    assert f"足した行や列に、範囲が届いていない: {kind} 表!A1:C4" in (out := capsys.readouterr().out), out
+    make_(True, "D")
+    capsys.readouterr()
+    assert h.main(["done", "範囲も広げた"]) == 0 and "届いていない" not in capsys.readouterr().out
+
+
+@needs_office
+def test_source_column_removed_is_not_taken_for_a_move(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def make_(cut):
+        c = dict(zip("DE", "CD" if cut else "DE"))
+        rows = [(f"r{k}", "東西"[k % 2], k, k * 7) for k in range(2, 10)]
+        write_book({"明細!A1": "番", "明細!B1": "店", **({} if cut else {"明細!C1": "メモ", **{f"明細!C{r}": f"m{r}" for r in range(2, 10)}}), f"明細!{c['D']}1": "数", f"明細!{c['E']}1": "額",
+                    **{f"明細!{k}{r}": v for r, x in enumerate(rows, 2) for k, v in zip(("A", "B", c["D"], c["E"]), x)},
+                    "集計!A1": "店", "集計!B1": "数", "集計!C1": "額", "集計!D1": "平均", "集計!A2": "東", "集計!A3": "西",
+                    **{f"集計!{to}{r}": f"=SUMIF(明細!B2:B9,A{r},明細!{c[k]}2:{c[k]}9)" for r in (2, 3) for to, k in (("B", "D"), ("C", "E"))}, **{f"集計!D{r}": f"=C{r}/B{r}" for r in (2, 3)}})
+    make_(False)
+    assert h.main(["brief", "x"]) == 0
+    make_(True)
+    capsys.readouterr()
+    assert h.main(["done", "メモの列を消した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+@pytest.mark.parametrize("unit", [1, datetime.timedelta(seconds=1)])
+def test_count_of_text_results_is_updated_without_asking(tmp_path, monkeypatch, capsys, unit):
+    monkeypatch.chdir(tmp_path)
+    base = {"表!A1": "名", "表!B1": "記録", "表!C1": "目標", "表!D1": "判定", **{f"表!A{r}": f"n{r}" for r in range(2, 12)}, **{f"表!B{r}": r * 10 * unit for r in range(2, 12)}, **{f"表!C{r}": 75 * unit for r in range(2, 12)},
+            **{f"表!D{r}": f'=IF(B{r}<=C{r},"達成","まだ")' for r in range(2, 12)}, "表!A12": "達成の数", "表!D12": '=COUNTIF(D2:D11,"達成")'}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "表!D12"]) == 0
+    write_book({**base, **{f"表!C{r}": 55 * unit for r in range(2, 12)}})
+    capsys.readouterr()
+    assert h.main(["done", "目標を変えた"]) == 0, capsys.readouterr().out

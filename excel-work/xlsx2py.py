@@ -395,7 +395,7 @@ def lost_parts(path):
     with zipfile.ZipFile(path) as z:
         names = z.namelist()
         for word, label in (("vbaproject", "マクロ（VBA）"), ("pivottables/", "ピボットテーブル"), ("slicer", "スライサー"), ("externallinks/", "ほかのブックへのリンク"),
-                            ("connections.xml", "外部データの接続"), ("activex", "ActiveX の部品"), ("ctrlprops/", "フォームの部品（ボタンなど）"), ("chartex", "新しい種類のグラフ")):
+                            ("connections.xml", "外部データの接続"), ("activex", "ActiveX の部品"), ("ctrlprops/", "フォームの部品（ボタンなど）"), ("chartex", "新しい種類のグラフ"), ("diagrams/data", "SmartArt"), ("threadedcomments/", "会話型のコメント")):
             n = sum(word in x.lower() and not x.endswith(".rels") for x in names)
             if n:
                 out.append(f"{label} {n} 個")
@@ -405,7 +405,7 @@ def lost_parts(path):
         sp = ext = 0
         for x in names:
             if x.startswith("xl/drawings/drawing"):
-                sp += len(re.findall(rb"<xdr:sp[ >]", z.read(x)))
+                sp += len(re.findall(rb"<xdr:(?:sp|cxnSp|grpSp)[ >]", z.read(x)))
             elif x.startswith("xl/worksheets/sheet"):
                 ext += bool(re.search(rb"<x14:(conditionalFormatting|dataValidation|sparkline)", z.read(x)))
         out += [f"図形・テキストボックス {sp} 個"] * bool(sp) + [f"新しい形の条件付き書式・入力規則・スパークライン（{ext} シート）"] * bool(ext)
