@@ -4458,3 +4458,211 @@ def test_ok_in_any_order_keeps_all_known_numbers(tmp_path, monkeypatch, capsys, 
     if h.Project(tmp_path).state.get("waiting"):
         assert h.main(["ok", *h.Project(tmp_path).state["waiting"]["cells"].split()]) == 0, capsys.readouterr().out
     assert remembered() == ["明細!D6 = 390", "明細!D7 = 78", "明細!D8 = 468"]
+
+
+@needs_office
+def test_words_like_newly_made_do_not_hide_losses(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    set_app("book.xlsx", "Microsoft Excel")
+    for words in ("新しく作った", "月別集計シートを新規作成", "集計シートを新しく作った"):
+        for x in [*Path(".").glob("history_*"), Path("spec.md"), Path("AGENTS.md")]:
+            x.unlink(missing_ok=True)
+        write_book(bill(ITEMS))
+        set_app("book.xlsx", "Microsoft Excel")
+        assert h.main(["brief", "x"]) == 0
+        write_book({**bill(ITEMS), "明細!D3": 40, "集計!A1": "計", "集計!B1": "=明細!D5"})
+        capsys.readouterr()
+        assert h.main(["done", words]) == 1 and "失われた" in capsys.readouterr().out
+
+
+def excel_colour_rule(path, formula="COUNTIF(祝日!$A$1:$A$2,A2)>0", target="A2:A4"):
+    """別シートを見る条件付き書式を、Excel が書く形（拡張部分）で足す。"""
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    ext = ('<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings>'
+           '<x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="expression" priority="1" id="{0B3E6C1E-0000-4000-8000-000000000001}">'
+           f'<xm:f>{formula.replace(">", "&gt;")}</xm:f><x14:dxf><font><b/><color rgb="FF9C0006"/></font><fill><patternFill><bgColor rgb="FFFFC7CE"/></patternFill></fill></x14:dxf></x14:cfRule>'
+           f'<xm:sqref>{target}</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>')
+    files["xl/worksheets/sheet1.xml"] = files["xl/worksheets/sheet1.xml"].replace(b"</worksheet>", ext.encode() + b"</worksheet>")
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    set_app(path, "Microsoft Excel")
+
+
+@needs_office
+def test_colour_rule_that_looks_at_another_sheet_is_kept(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({**bill(ITEMS), "祝日!A1": "b", "祝日!A2": "z"})
+    excel_colour_rule("book.xlsx")
+    assert h.main(["brief", "x"]) == 0
+    for k in (11, 12):
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["明細"]["C2"] = k
+        wb.save("book.xlsx")
+        capsys.readouterr()
+        assert h.main(["done", f"{k} にした"]) == 0, capsys.readouterr().out
+        rules = [(str(x.sqref), r.formula, r.dxf.font.b, r.dxf.font.color.rgb, r.dxf.fill.bgColor.rgb) for x in openpyxl.load_workbook("book.xlsx")["明細"].conditional_formatting for r in x.rules]
+        assert rules == [("A2:A4", ["COUNTIF(祝日!$A$1:$A$2,A2)>0"], True, "FF9C0006", "FFFFC7CE")]
+
+
+def cached(path, results):
+    """Excel が計算して保存したブックに見せる（式に計算結果を付ける）。"""
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    names = openpyxl.load_workbook(path).sheetnames
+    for ref, v in results.items():
+        s, _, at = ref.partition("!")
+        n = f"xl/worksheets/sheet{names.index(s) + 1}.xml"
+        files[n], k = re.subn(rf'(<c r="{at}"[^>]*>.*?)<v ?/>|(<c r="{at}"[^>]*>.*?)<v></v>'.encode(), lambda m: (m[1] or m[2]) + f"<v>{v}</v>".encode(), files[n], count=1, flags=re.S)
+        assert k == 1, ref
+    files["xl/workbook.xml"] = re.sub(rb"<calcPr[^>]*/>", b'<calcPr calcId="191029"/>', files["xl/workbook.xml"])
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    set_app(path, "Microsoft Excel")
+
+
+@needs_office
+@pytest.mark.parametrize("note", [False, True])
+def test_results_from_excel_survive_a_plain_save(tmp_path, monkeypatch, capsys, note):
+    monkeypatch.chdir(tmp_path)
+
+    def cells(code):
+        return {"表!A1": "x", "表!B1": 100, "表!A2": "y", "表!B2": 200, "表!A3": "z", "表!B3": 300, "見積!A1": code, "見積!B1": "=_xlfn.XLOOKUP(A1,表!A1:A3,表!B1:B3)", "見積!B2": "=B1*2"}
+    write_book(cells("x"))
+    cached("book.xlsx", {"見積!B1": 100, "見積!B2": 200})
+    assert h.main(["brief", "x"]) == 0
+    openpyxl.load_workbook("book.xlsx").save("book.xlsx")      # 手順書のコードは、読んで保存してから ok や done を動かす
+    assert h.main(["log"]) == 0 and h.main(["ok", "見積!B2"]) == 0, capsys.readouterr().err
+    write_book({**cells("y"), **({"表!B4": "別途相談（3件）"} if note else {})})
+    capsys.readouterr()
+    assert h.main(["done", "品番を変えた"]) == 2
+    assert "①" in capsys.readouterr().out and h.Project(tmp_path).version()["kind"] == h.WIP
+    cached("book.xlsx", {"見積!B1": 200, "見積!B2": 400})      # 本人が Excel で上書き保存した
+    assert h.main(["log"]) == 0
+    openpyxl.load_workbook("book.xlsx").save("book.xlsx")
+    capsys.readouterr()
+    code = h.main(["done", "品番を変えた"])
+    out = capsys.readouterr().out
+    if code:
+        assert code == 1 and h.main(["ok", *asked_cells(out)]) == 0, out
+    assert remembered() == ["見積!B2 = 400"]
+
+
+@needs_office
+def test_new_book_with_numeric_table_headings_is_stopped(tmp_path, monkeypatch, capsys):
+    from openpyxl.worksheet.table import Table
+    monkeypatch.chdir(tmp_path)
+    write_book({"表!A1": "店", "表!B1": 2024, "表!A2": "a", "表!B2": 1, "計!A1": "=SUM(表!B2:B2)"})
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["表"].add_table(Table(displayName="一覧", ref="A1:B2"))
+    wb.save("book.xlsx")
+    assert h.main(["brief", "作る"]) == 0 and h.main(["done", "新しく作った"]) == 1
+    assert "見出しと列名が合っていない" in capsys.readouterr().out
+
+
+@needs_office
+def test_the_few_that_changed_differently_are_shown(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    kinds = ["食費", "日用", "交通"]
+    base = {"表!A1": "名", "表!B1": "住所", "表!C1": "分類", **{f"表!A{r}": f"n{r}" for r in range(2, 62)}, **{f"表!B{r}": f"東京都{r}番" if r in (9, 33) else f"東京{r}番" for r in range(2, 62)}, "表!C2": "食費", "表!C12": "食費", "表!C40": "日用"}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0
+
+    def lines(cells, message):
+        write_book(cells)
+        capsys.readouterr()
+        assert h.main(["done", message]) == 0, capsys.readouterr().out
+        return capsys.readouterr().out
+    now = {**base, **{f"表!C{r}": kinds[(r - 2) % 3] for r in range(2, 62)}}
+    out = lines(now, "分類の空きを埋めた")
+    assert "もとの中身を書きつぶした: 表!C12「食費」→「日用」、表!C40「日用」→「交通」" in out and "diff 1 --all" in out, out
+    now.update({f"表!B{r}": base[f"表!B{r}"].replace("東京", "東京都") for r in range(2, 62)})
+    out = lines(now, "東京都に直した")
+    assert "（2回かかった）: 表!B9「東京都9番」→「東京都都9番」、表!B33" in out, out
+    rows = sorted(range(2, 62), key=lambda r: -r)
+    out = lines({**{k: v for k, v in now.items() if k.endswith("1") and len(k) == 4}, **{f"表!{c}{r}": now[f"表!{c}{x}"] for r, x in enumerate(rows, 2) for c in "ABC"}}, "逆に並べた")
+    assert "書きつぶした" not in out and "無くなった行" not in out and "ほとんどは" not in out, out
+
+
+@needs_office
+def test_row_lost_while_sorting_and_marks_left_behind(tmp_path, monkeypatch, capsys):
+    from openpyxl.comments import Comment
+    from openpyxl.styles import PatternFill
+    monkeypatch.chdir(tmp_path)
+    people = [(f"会員{k:02}", f"{k * 7 % 5}区", f"090-{k:04}") for k in range(1, 21)]
+
+    def make_(rows, marks):
+        write_book({"名簿!A1": "名", "名簿!B1": "地区", "名簿!C1": "電話", **{f"名簿!{c}{r}": v for r, x in enumerate(rows, 2) for c, v in zip("ABC", x)}})
+        wb = openpyxl.load_workbook("book.xlsx")
+        for r in marks:
+            wb["名簿"][f"A{r}"].fill = PatternFill("solid", fgColor="FFFF00")
+        if marks:
+            wb["名簿"][f"A{marks[0]}"].comment = Comment("要連絡", "x")
+        wb.save("book.xlsx")
+    make_(people, [3, 8])
+    assert h.main(["brief", "x"]) == 0
+    order = sorted(people, key=lambda x: (x[1], x[0]))
+    make_(order, [3, 8])
+    capsys.readouterr()
+    assert h.main(["done", "地区の順にした"]) == 0 and "色かメモが元の行の番地に残っている: 3 行" in capsys.readouterr().out
+    assert h.main(["restore", "1"]) == 0
+    make_(order, [order.index(people[1]) + 2, order.index(people[6]) + 2])
+    capsys.readouterr()
+    assert h.main(["done", "色も動かした"]) == 0 and "残っている" not in capsys.readouterr().out
+    make_([*order[:18], order[19], order[19]], [])
+    capsys.readouterr()
+    assert h.main(["done", "写し間違えた", "--removed-ok", "メモは要らない"]) == 0
+    out = capsys.readouterr().out
+    assert f"無くなった行（もとの 20 行「{order[18][0]}・" in out and f"2つになった行（「{order[19][0]}・" in out, out
+
+
+@needs_office
+def test_look_lost_by_rebuilding_a_sheet(tmp_path, monkeypatch, capsys):
+    from openpyxl.styles import PatternFill
+    monkeypatch.chdir(tmp_path)
+
+    def make_(hidden, dress=True):
+        write_book({"表!A1": "名", "表!B1": "会費", "表!C1": "内情", "表!A2": "a", "表!B2": 1, "表!C2": 2})
+        wb = openpyxl.load_workbook("book.xlsx")
+        ws = wb["表"]
+        if dress:
+            for c in "ABC":
+                ws[f"{c}1"].fill = PatternFill("solid", fgColor="DDDDDD")
+                ws.column_dimensions[c].width = 20
+            ws.freeze_panes = "A2"
+        if hidden:
+            ws.column_dimensions[hidden].hidden = True
+        wb.save("book.xlsx")
+    make_("C")
+    assert h.main(["brief", "x"]) == 0
+    make_("B")
+    capsys.readouterr()
+    assert h.main(["done", "直した"]) == 0 and "隠した列が、内情 から 会費 に変わった" in capsys.readouterr().out
+    make_(None, dress=False)
+    capsys.readouterr()
+    assert h.main(["done", "作り直した"]) == 0
+    out = capsys.readouterr().out
+    assert all(x in out for x in ("色やメモ 3 セルが全部消えた", "枠の固定（A2）が消えた", "列の幅が全部もとに戻った")), out
+
+
+@needs_office
+def test_named_range_widened_with_the_rows_is_not_asked(tmp_path, monkeypatch, capsys):
+    from openpyxl.workbook.defined_name import DefinedName
+    monkeypatch.chdir(tmp_path)
+
+    def make_(items):
+        write_book({**bill(items), "控え!A1": "最大", "控え!B1": "=MAX(数量一覧)"})
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb.defined_names["数量一覧"] = DefinedName("数量一覧", attr_text=f"明細!$D$2:$D${len(items) + 1}")
+        wb.save("book.xlsx")
+    items = [(f"p{k}", k, 10) for k in range(1, 8)]
+    make_(items)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "明細!D9"]) == 0
+    make_([*items, ("新", 1, 1)])
+    capsys.readouterr()
+    assert h.main(["done", "1行足した"]) == 0, capsys.readouterr().out
