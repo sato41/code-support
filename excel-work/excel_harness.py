@@ -73,6 +73,9 @@ try:
     from openpyxl.worksheet._reader import WorksheetReader, WorkSheetParser
     from openpyxl.worksheet.datavalidation import DataValidation, DataValidationList
     from openpyxl.worksheet.table import TableColumn
+    from openpyxl.chart.chartspace import ChartSpace
+    from openpyxl.chart.reader import read_chart
+    from openpyxl.xml.functions import fromstring as xml_fromstring, tostring as xml_tostring
     from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
     from openpyxl.worksheet.worksheet import Worksheet
@@ -904,7 +907,7 @@ def parts(path: Path) -> collections.Counter:
     """openpyxl などで保存し直すと黙って落ちやすい部品の数。"""
     kinds = {"グラフ": r"xl/charts/chart\d+\.xml", "画像": r"xl/media/.+", "ピボット": r"xl/pivotTables/.+\.xml",
              "マクロ": r"xl/vbaProject\.bin", "スライサー": r"xl/slicers/.+\.xml", "表": r"xl/tables/.+\.xml",
-             "コメント": r"xl/(comments|threadedComments).*\.xml", "フォーム部品": r"xl/ctrlProps/.+", "外部接続": r"xl/connections\.xml"}
+             "コメント": r"xl/(comments|threadedComments).*\.xml", "フォーム部品": r"xl/ctrlProps/.+", "外部接続": r"xl/connections\.xml", "新しい形のグラフ（ウォーターフォールなど）": r"xl/charts/chartEx\d+\.xml", "セルの中のチェックボックスなど": r"xl/featurePropertyBag/.+"}
     tags = {"入力規則": rb"<(?:x14:)?dataValidation[ >]", "条件付き書式": rb"<(?:x14:)?cfRule[ >]", "シート保護": rb"<sheetProtection[ >]",
             "図形": rb"<xdr:(?:sp|cxnSp|grpSp)[ >]", "スパークライン": rb"<x14:sparkline>"}
     out: collections.Counter = collections.Counter()
@@ -1088,6 +1091,115 @@ def put_back_shapes(old: Path, new: Path, words: str = "") -> list[str]:
         return []
     tmp.replace(new)
     return count
+
+
+C_NS = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
+CHART_F = re.compile(rb"(<(?:c:)?f>)([^<]*)(</(?:c:)?f>)")
+
+
+def charts_of(z: zipfile.ZipFile) -> dict[str, list[str]]:
+    """シート名 → グラフの部品（図の中の並び順）。"""
+    out = {}
+    for sheet, (_, part) in drawings(z).items():
+        rel = f"{posixpath.dirname(part)}/_rels/{posixpath.basename(part)}.rels" if part else ""
+        if rel not in z.namelist():
+            continue
+        to = {r.get("Id"): posixpath.normpath(posixpath.join("/" + posixpath.dirname(part), r.get("Target", ""))).lstrip("/") for r in ET.fromstring(z.read(rel))}
+        out[sheet] = [to[i] for x in ET.fromstring(z.read(part)).iter(f"{C_NS}chart") if (i := x.get(f"{{{R_NS}}}id")) in to and to[i] in z.namelist()]
+    return out
+
+
+def chart_core(raw: bytes) -> tuple[str, list[str]]:
+    """openpyxl が読み書きするグラフの中身（参照と、控えの値を除く）と、参照の並び。"""
+    tree = read_chart(ChartSpace.from_tree(xml_fromstring(raw)))._write()
+    x = ET.fromstring(xml_tostring(tree))
+    refs = []
+    for e in x.iter():
+        for k in list(e):
+            if k.tag in (f"{C_NS}numCache", f"{C_NS}strCache", f"{C_NS}multiLvlStrCache"):
+                e.remove(k)
+        if e.tag == f"{C_NS}f":
+            refs.append(e.text or "")
+            e.text = ""
+        elif e.text == "None" or e.text and not e.text.strip():
+            e.text = ""
+    return ET.tostring(x, encoding="unicode"), refs
+
+
+def keep_looks(raw: bytes, now: bytes) -> bytes:
+    """AI が直したグラフに、openpyxl が落とした見た目（文字の大きさ、タイトルなしの印、データテーブルなど）だけを戻す。"""
+    a, b = ET.fromstring(raw), ET.fromstring(now)
+    order = {"": ("date1904", "lang", "roundedCorners", "style", "clrMapOvr", "pivotSource", "protection", "chart", "spPr", "txPr", "externalData", "printSettings", "userShapes", "extLst"),
+             "chart": ("title", "autoTitleDeleted", "pivotFmts", "view3D", "floor", "sideWall", "backWall", "plotArea", "legend", "plotVisOnly", "dispBlanksAs", "extLst"),
+             "chart/plotArea": ("dTable", "spPr", "extLst")}
+    for at, names in (("", ("roundedCorners", "txPr")), ("chart", ("autoTitleDeleted", "view3D")), ("chart/plotArea", ("dTable", "spPr"))):
+        path = "/".join(C_NS + x for x in at.split("/")) if at else "."
+        p, q = a.find(path), b.find(path)
+        for n in names:
+            if p is None or q is None or (x := p.find(C_NS + n)) is None or q.find(C_NS + n) is not None or n == "autoTitleDeleted" and q.find(f"{C_NS}title") is not None:
+                continue
+            after = set(order[at][order[at].index(n) + 1:])
+            q.insert(next((k for k, y in enumerate(q) if y.tag.replace(C_NS, "") in after), len(q)), copy.deepcopy(x))
+    return b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + ET.tostring(b)
+
+
+def put_back_charts(old: Path, new: Path) -> int:
+    """openpyxl で保存すると、グラフの見た目の一部が黙って落ちる。AI が触っていないグラフは、前のブックの中身をそのまま戻す。参照だけ直したものは、参照だけを差し替える。"""
+    if not by_openpyxl(new):
+        return 0
+    files = {}
+    with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
+        was, now = charts_of(a), charts_of(b)
+        if not any(was.values()) or not any(now.values()):
+            return 0
+        back = renamed_sheets(Book(old), Book(new)) if any(x not in was for x in now) else {}
+        for sheet, parts_ in now.items():
+            left = []
+            for n in was.get(back.get(sheet, sheet), []):
+                try:
+                    left.append((a.read(n), *chart_core(a.read(n))))
+                except Exception:      # openpyxl が読めない形のグラフ
+                    pass
+            same_count = len(left) == len(parts_)
+            for k, n in enumerate(parts_):
+                raw = b.read(n)
+                try:
+                    core, refs = chart_core(raw)
+                except Exception:
+                    continue
+                hit = next((x for x in left if x[1:] == (core, refs)), None) or next((x for x in left if x[1] == core), None)
+                if hit:
+                    left.remove(hit)
+                    data = re.sub(rb"<c:userShapes\b[^>]*/>|<c:externalData\b.*?</c:externalData>|<c:externalData\b[^>]*/>", b"", hit[0], flags=re.S)
+                    if hit[2] != refs:
+                        old_refs = [html.unescape(m[2].decode("utf-8")) for m in CHART_F.finditer(data)]
+                        if old_refs != hit[2] or len(refs) != len(old_refs):
+                            data = keep_looks(hit[0], raw)
+                        else:
+                            to = iter(refs)
+                            data = CHART_F.sub(lambda m: m[1] + html.escape(next(to), quote=False).encode("utf-8") + m[3], data)
+                            data = re.sub(rb"<c:(numCache|strCache|multiLvlStrCache)>.*?</c:\1>", b"", data, flags=re.S)      # 前の範囲の値の控え
+                elif same_count and left:
+                    data = keep_looks(left[min(k, len(left) - 1)][0], raw)
+                else:
+                    continue
+                if data != raw:
+                    ET.fromstring(data)
+                    chart_core(data)
+                    files[n] = data
+        if not files:
+            return 0
+        tmp = new.with_name(new.name + ".tmp")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as c:
+            for i in b.infolist():
+                c.writestr(i, files.get(i.filename) or b.read(i))
+    try:
+        openpyxl.load_workbook(io.BytesIO(tmp.read_bytes())).close()
+    except Exception:
+        tmp.unlink()
+        return 0
+    tmp.replace(new)
+    return len(files)
 
 
 def fix_none(path: Path) -> int:
@@ -1426,6 +1538,8 @@ class Project:
                            "（例: wb.save(sys.argv[1])）")
             if r.returncode or not out.exists():
                 raise Stop(f"{self.source.name} が動かない（出力先を1つ目の引数に取る形にする）:\n" + (r.stdout + r.stderr)[-1500:])
+            if self.state["versions"]:
+                put_back_charts(self.base(), out)
             new = Book(out)
             if now and not old:
                 if now.fingerprint() != new.fingerprint():
@@ -1694,7 +1808,7 @@ PLAIN_TOTAL = re.compile(r"=(?:SUM|AVERAGE|MAX|MIN|COUNT|MEDIAN|LARGE|SMALL|PROD
 def shifted_values(old: Book, new: Book, ch: dict[Cell, tuple]) -> dict[str, tuple[int, int, int]]:
     """値だけの行が、行の追加・削除でまとめてずれているシート → (初めの行, 終わりの行, ずれた行数)。"""
     out, guess = {}, row_steps(old, new, ch)
-    for s in {c[0] for c in ch}:
+    for s in sorted({c[0] for c in ch}):
         mine = [c for c in ch if c[0] == s and c in old.cells and c not in old.formulas]
         if len({c[1] for c in mine}) < 3:
             continue
@@ -3109,6 +3223,8 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
         by_openpyxl(p.book_path)      # 壊れたファイルなら、ここで止まる
     if p.source is None and p.book_path.exists() and none_added(p.look_base(), p.book_path) and not chart_texts(p.look_base())["None"]:
         fix_none(p.book_path)
+    if p.source is None and p.book_path.exists():
+        put_back_charts(p.look_base(), p.book_path)
     if p.source is None and p.book_path.exists() and (back_ := put_back_shapes(p.look_base(), p.book_path, removed_ok or "")):
         print(f"保存で落ちた図形 {len(back_)} 個を、前のブックから戻した（{'、'.join(f'「{x}」' for x in back_[:5])}。位置は前のまま。行や列を足したなら、本人が Excel で見て動かす）。"
               f"消すよう頼まれたものなら done に --removed-ok \"図形「{back_[0]}」は要らない\" を付ける")
@@ -3707,9 +3823,10 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         return c in old.formulas and d not in (None, c) and d in book.formulas and book.formulas[d] != old.formulas[c]
 
     if cut := [c for c in cut_off(old, book, ch, shift) if not fresh(c)]:
-        a, b, k = next(iter(shift.values()))
         for box, m in groups(cut):
-            doubts.append((m, f"{next(iter(shift))} の {a}〜{b} 行が {abs(k)} 行{'下' if k > 0 else '上'}へずれたが、{box_text(box)} の式が見る範囲は元のまま。行が外れていないか"))
+            seen_ = next((q[0] for q in book.refs(m[0])[0] if q[0] in shift), next(iter(shift)))
+            a, b, k = shift[seen_]
+            doubts.append((m, f"{seen_} の {a}〜{b} 行が {abs(k)} 行{'下' if k > 0 else '上'}へずれたが、{box_text(box)} の式が見る範囲は元のまま。行が外れていないか"))
     if easy:
         unseen = [d for c in old.used for t in [shift.get(c[0])] if t and t[0] <= c[1] <= t[1] and (d := (c[0], c[1] + t[2], c[2])) in book.cells and d not in book.used]
         if unseen:
@@ -4731,7 +4848,7 @@ def command(a: argparse.Namespace) -> int:
             and digest(p.book_path.read_bytes()) not in {v["files"].get(p.state["book"]) for v in p.state["versions"]}:
         p.find_old()
     if a.cmd in ("brief", "log") and p.note_hand() and a.cmd == "log":
-        print("本人が Excel で保存し直したブックを控えた（図形・色などの直しは、次の done で落とさない）\n")
+        print("本人が Excel で保存し直したブックを控えた（図形・グラフ・色などの直しは、次の done で落とさない）\n")
     if a.cmd in ("brief", "log") and p.state.get("hand") and (n := p.state.get("old_book")):
         print(f"注意: 本人が、古い版 {n} の写しに手を入れたらしい（最新は版 {p.version()['n']}）。このまま続けると、版 {n} のあとの直しが消える。"
               f"本人が入れた分を控えてから restore {p.version()['n']} で最新に戻し、入れ直すのがよい。このまま進めるときも、done が消える直しを出して聞く\n")
@@ -4759,10 +4876,12 @@ def command(a: argparse.Namespace) -> int:
         if chart_texts(p.base())["None"]:
             raise Stop("もとのグラフにも None という文字があるので、自動では直せない")
         if not none_added(p.base(), p.book_path):
+            put_back_charts(p.base(), p.book_path)
             print("直す所は無い")
             return 0
         kept = p.keep([p.state["book"]])
         print(f"グラフの「None」{fix_none(p.book_path)} か所を空の文字に戻した（前のブックの控え: {kept}）")
+        put_back_charts(p.base(), p.book_path)
         return 0
     if a.cmd == "diff":
         olds = Book(p.book_at(a.old))

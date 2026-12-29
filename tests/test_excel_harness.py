@@ -4029,3 +4029,107 @@ def test_time_below_a_number_is_not_text(tmp_path, monkeypatch, capsys):
     assert h.main(["brief", "x"]) == 0
     write_book({**cells, "設定!A2": "所定", "設定!B2": datetime.time(8, 0)})
     assert h.main(["done", "時刻を足した"]) == 0, capsys.readouterr().out
+
+
+def dress_chart(path="book.xlsx"):
+    """グラフに、Excel が書く見た目の設定（openpyxl が落とすもの）を付ける。"""
+    import xml.etree.ElementTree as ET
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    for n in [x for x in files if x.startswith("xl/charts/chart")]:
+        ET.register_namespace("c", "http://schemas.openxmlformats.org/drawingml/2006/chart")
+        ET.register_namespace("a", "http://schemas.openxmlformats.org/drawingml/2006/main")
+        x = ET.tostring(ET.fromstring(files[n]), encoding="unicode")
+        x = re.sub(r"<c:roundedCorners[^>]*/>|<c:autoTitleDeleted[^>]*/>", "", x)
+        x = x.replace("<c:chart>", '<c:roundedCorners val="0"/><c:chart>', 1)
+        x = re.sub(r"<c:plotArea>", '<c:autoTitleDeleted val="1"/><c:plotArea>', x, count=1)
+        x = x.replace("</c:plotArea>", '<c:dTable><c:showHorzBorder val="1"/><c:showVertBorder val="1"/><c:showOutline val="1"/><c:showKeys val="1"/></c:dTable><c:spPr><a:solidFill><a:srgbClr val="FFEECC"/></a:solidFill></c:spPr></c:plotArea>')
+        x = x.replace("</c:chartSpace>", '<c:txPr><a:bodyPr/><a:p><a:pPr><a:defRPr sz="1800" b="1"/></a:pPr><a:endParaRPr lang="ja-JP"/></a:p></c:txPr></c:chartSpace>')
+        files[n] = x.encode()
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    set_app(path, "Microsoft Excel")
+
+
+def chart_xml(path="book.xlsx"):
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        return "".join(z.read(n).decode() for n in sorted(z.namelist()) if n.startswith("xl/charts/chart"))
+
+
+LOOKS = ('roundedCorners val="0"', 'autoTitleDeleted val="1"', "dTable>", 'sz="1800"', "FFEECC")
+
+
+@needs_office
+def test_look_of_charts_survives(tmp_path, monkeypatch, capsys):
+    from openpyxl.chart import BarChart, Reference
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    for at, col in (("J2", 4), ("J20", 2)):
+        c = BarChart()
+        c.add_data(Reference(wb["明細"], min_col=col, min_row=1, max_row=4), titles_from_data=True)
+        wb["明細"].add_chart(c, at)
+    wb.save("book.xlsx")
+    dress_chart()
+    first = chart_xml()
+    assert all(x in first for x in LOOKS)
+
+    def change(f, message):
+        wb = openpyxl.load_workbook("book.xlsx")
+        f(wb)
+        wb.save("book.xlsx")
+        lost = chart_xml()
+        capsys.readouterr()
+        assert h.main(["done", message]) == 0, capsys.readouterr().out
+        openpyxl.load_workbook("book.xlsx")
+        return lost
+    assert h.main(["brief", "x"]) == 0
+    lost = change(lambda wb: wb["明細"].__setitem__("C2", 11), "価を直した")
+    assert not any(x in lost for x in LOOKS[1:]) and chart_xml() == first      # 触っていないグラフは、1文字も変わらない
+
+    def widen(wb):
+        for s in wb["明細"]._charts[0].series:
+            s.val.numRef.f = "'明細'!$D$2:$D$3"
+    change(widen, "グラフの範囲を直した")
+    x = chart_xml()
+    assert "$D$2:$D$3" in x and all(x.count(k) == first.count(k) for k in LOOKS)
+
+    def rename(wb):
+        wb["明細"]._charts[1].style = 5
+        wb["明細"].title = "明細2"
+        for c in wb["明細2"]._charts:
+            for s in c.series:
+                s.val.numRef.f = s.val.numRef.f.replace("明細", "明細2")
+                s.tx.strRef.f = s.tx.strRef.f.replace("明細", "明細2")
+    change(rename, "名前と、グラフの形を変えた")
+    x = chart_xml()
+    assert "'明細'!" not in x and all(x.count(k) == first.count(k) for k in LOOKS), x[:3000]
+    assert h.main(["code"]) == 0, capsys.readouterr().err
+    made = next(Path(".").glob("作成_*.py.txt"))
+    made.write_text(made.read_text(encoding="utf-8").replace("=SUM(D2:D4)", "=SUM(D2:D4)+0"), encoding="utf-8")
+    h.main(["done", "コードで直した"])
+    assert h.main(["code", "--end"]) == 0 and all(chart_xml().count(k) == first.count(k) for k in LOOKS), capsys.readouterr()
+
+
+@needs_office
+def test_chart_removed_by_request_stays_removed(tmp_path, monkeypatch, capsys):
+    from openpyxl.chart import BarChart, LineChart, Reference
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    for kind, at, col in ((BarChart, "J2", 4), (LineChart, "J20", 2)):
+        c = kind()
+        c.add_data(Reference(wb["明細"], min_col=col, min_row=1, max_row=4), titles_from_data=True)
+        wb["明細"].add_chart(c, at)
+    wb.save("book.xlsx")
+    dress_chart()
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    del wb["明細"]._charts[0]
+    wb.save("book.xlsx")
+    assert h.main(["done", "棒グラフを消した", "--removed-ok", "棒グラフはもう要らない"]) == 0, capsys.readouterr().out
+    x = chart_xml()
+    assert "lineChart" in x and "barChart" not in x and all(x.count(k) >= 1 for k in LOOKS)
