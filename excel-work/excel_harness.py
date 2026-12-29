@@ -1796,6 +1796,8 @@ class Project:
             if got is None:
                 vals, how = values(self.base(), old)
                 got = None if vals is None else {c: plain_result(vals.get(c)) for c in old.formulas}
+                if got and "LibreOffice" in how and (kept := self.results()):      # ここでは計算できない式は、残してある結果のまま
+                    got.update({c: kept[c] for c in unknown_to_office(old) if c in kept})
             self._before = got, how
         return self._before
 
@@ -2028,6 +2030,15 @@ def renamed_sheets(old: Book, new: Book) -> dict[str, str]:
     return back
 
 
+def replaced_sheet(old: Book, new: Book, sheet: str) -> bool:
+    """今のシートが、1枚消えて1枚増えたので改名とみなしたもので、中身は半分も同じでない（月のシートの入れ替わりなど）。"""
+    was = renamed_sheets(old, new).get(sheet)
+    if not was:
+        return False
+    mine = [(c, v) for c, v in old.cells.items() if c[0] == was]
+    return sum(new.cells.get((sheet, *c[1:])) == v for c, v in mine) * 2 <= len(mine) or len(rest := [(c, v) for c, v in mine if countable(v) and c not in old.formulas]) > 3 and sum(new.cells.get((sheet, *c[1:])) == v for c, v in rest) * 4 < len(rest)
+
+
 PLAIN_TOTAL = re.compile(r"=(?:SUM|AVERAGE|MAX|MIN|COUNT|MEDIAN|LARGE|SMALL|PRODUCT)\([^()]*\)", re.I)
 
 
@@ -2230,9 +2241,40 @@ def head_name(b: Book, c: Cell, title: bool = False) -> str:
     return text_at(b, (c[0], rows[k], c[2]))
 
 
+def row_keys(b: Book) -> dict[Cell, str]:
+    """行の名前の代わりになる、表の左端の日付・年・通し番号。文字の名前が無い表（月ごとの推移など）で、どの行の数字かを見分ける。"""
+    if not hasattr(b, "_keys"):
+        b._keys = {}
+        cols = collections.defaultdict(list)
+        for c, v in b.cells.items():
+            if countable(v) and c not in b.formulas and (c[0], c[1], c[2] - 1) not in b.cells:
+                cols[c[0], c[2]].append(c[1])
+        for (s, k), rows in cols.items():
+            rows.sort()
+            start = 0
+            for x in range(1, len(rows) + 1):
+                if x < len(rows) and rows[x] == rows[x - 1] + 1:
+                    continue
+                run, start = rows[start:x], x
+                got = [b.cells[s, r, k] for r in run]
+                if len(run) < 3 or len(set(got)) < len(got) or sum(any(text_at(b, (s, r, q)) for q in range(k + 1, k + 4)) for r in run) * 2 > len(run):
+                    continue
+                if not all(isinstance(v, str) for v in got):      # 日付でなければ、年か、ほぼ続いた番号だけ。数量や値は名前ではない
+                    if not all(isinstance(v, (int, float)) and v == int(v) for v in got) or not (all(1900 <= v <= 2200 for v in got) or min(got) >= 1 and len(got) > 3 and max(got) - min(got) < len(got) * 1.5):
+                        continue
+                b._keys.update({(s, r, k): str(v if isinstance(v, str) else int(v)) for r, v in zip(run, got)})
+    return b._keys
+
+
+def key_at(b: Book, c: Cell) -> str:
+    """その行の、左にある日付・年・通し番号。"""
+    keys = row_keys(b)
+    return next((v for k in range(c[2] - 1, 0, -1) if (v := keys.get((c[0], c[1], k)))), "") if keys else ""
+
+
 def row_name(b: Book, c: Cell) -> str:
-    """その行の、いちばん左の文字。"""
-    return next((v for k in range(1, c[2]) if (v := text_at(b, (c[0], c[1], k)))), "")
+    """その行の、いちばん左の文字。無ければ、日付・年・番号。"""
+    return next((v for k in range(1, c[2]) if (v := text_at(b, (c[0], c[1], k)))), "") or key_at(b, c)
 
 
 def other_row(old: Book, new: Book, ch: dict[Cell, tuple]) -> list[tuple[list[Cell], str]]:
@@ -2536,7 +2578,7 @@ def looks_changed(old: Book, new: Book) -> list[str]:
             out.append(f"{s}: 隠した列が、{'・'.join(sorted(p['hidden']))} から {'・'.join(sorted(q.get('hidden') or [])) or 'なし'} に変わった")
         if p.get("rows") and p["rows"] != q.get("rows"):
             a, b = (collections.Counter(x.get("rows") or []) for x in (p, q))
-            show = lambda x: "・".join(list(x.elements())[:4]) + (" ほか" if x.total() > 4 else "")
+            show = lambda x: "・".join(list(x.elements())[:4]) + (" ほか" if sum(x.values()) > 4 else "")
             if gone_ := a - b:
                 out.append(f"{s}: 隠していた行「{show(gone_)}」が、見えるようになった" + (f"（代わりに「{show(b - a)}」が隠れた）" if b - a else ""))
     return [f"見た目が変わった: {'、'.join(out[:5])}。わざとでなければ直す"] if out else []
@@ -3142,6 +3184,8 @@ def label(book: Book, c: Cell) -> str:
         if v := text_at(book, x):
             found.append(short(plain_day(v), 24))
             break
+    if not found and (v := key_at(book, c)):
+        found.append(plain_day(v))
     rows, r = text_rows(book, c[0], c[2]), c[1] - 1
     top = rows[k_ - 1] if (k_ := bisect.bisect_left(rows, c[1])) else 0
     while r > max(top, c[1] - 401) and ((c[0], r, c[2]) in book.cells or (c[0], r - 1, c[2]) in book.cells or r - 1 == top):
@@ -3645,8 +3689,9 @@ def known_rows(p: Project, book: Book, tests: list[str]) -> list[str]:
                 was = (renamed_sheets(p.base_book, book).get(was[0], was[0]), *was[1:])
             a, b = before.get(was), plain_result(p.vals.get(c))
             same = a == b or isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a - b) <= 1e-9 * max(1, abs(a), abs(b))
-            out.append(f"  {a1(c)}{label(book, c)}: " + (f"{result_text(b)}（変わらない）" if same else f"{result_text(a) if a is not None else '（空）'} → {result_text(b)}"
-                       + ("（入力の値か、行を足した分だけなので、聞かずに覚え直した）" if cell_name(c) in auto else "")))
+            out.append((same, f"  {a1(c)}{label(book, c)}: " + (f"{result_text(b)}（変わらない）" if same else f"{result_text(a) if a is not None else '（空）'} → {result_text(b)}"
+                       + ("（入力の値か、行を足した分だけなので、聞かずに覚え直した）" if cell_name(c) in auto else ""))))
+    out = [x for _, x in sorted(out, key=lambda x: x[0])] if len(out) > 12 else [x for _, x in out]      # 多いときは、動いた数字を先に
     return out[:12] + ([f"  ほか {len(out) - 12} 個"] if len(out) > 12 else [])
 
 
@@ -3705,7 +3750,7 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
     if touched and (back_ := put_back_shapes(p.look_base(), p.book_path, removed_ok or "")):
         print(f"保存で落ちた図形 {len(back_)} 個を、前のブックから戻した（{'、'.join(f'「{x}」' for x in back_[:5])}。位置は前のまま。行や列を足したなら、本人が Excel で見て動かす）。"
               f"消すよう頼まれたものなら done に --removed-ok \"図形「{back_[0]}」は要らない\"（全部なら \"図形は全部要らない\"）を付ける")
-    if touched and not re.search("スパークライン|グラフ", removed_ok or "") and put_back_extras(p.look_base(), p.book_path):
+    if touched and "スパークライン" not in (removed_ok or "") and put_back_extras(p.look_base(), p.book_path):
         print("保存で落ちたスパークラインを、前のブックから戻した（場所は前のまま。行や列を動かしたなら、本人が Excel で見る）")
     if touched:
         put_back_details(p.look_base(), p.book_path)
@@ -3869,6 +3914,8 @@ def named_at(b: Book, sheet: str, word: str) -> list[Cell]:
         for c in b.cells:
             if v := text_at(b, c):
                 b.words[c[0], v].append(c)
+        for c, v in row_keys(b).items():
+            b.words[c[0], v].append(c)
     return b.words.get((sheet, word), [])
 
 
@@ -3879,6 +3926,8 @@ def line_words(b: Book, sheet: str, side: int, first: int = 1, last: int = MAX_C
         if not first <= c[2] <= last:
             continue
         v = text_at(b, c) or b.cells[c]
+        if side == 1 and (key := row_keys(b).get(c)):
+            v = f"行 {key}"
         if side == 2 and c[1] > 400:      # 列は、初めの400行で見分ける
             v = "…"
         while len(out) <= c[side]:
@@ -4080,7 +4129,7 @@ def covers(words: str | None, old: Book, new: Book, c: Cell) -> bool:
 
 def names_left(b: Book, c: Cell) -> tuple[str, ...]:
     """その行の、左にある文字すべて（店・区分など）。"""
-    return tuple(v for k in range(1, c[2]) if (v := text_at(b, (c[0], c[1], k))))
+    return tuple(v for k in range(1, c[2]) if (v := text_at(b, (c[0], c[1], k)))) or ((v,) if (v := key_at(b, c)) else ())
 
 
 def renamed(old: Book, new: Book, a: Cell, b: Cell) -> bool:
@@ -4598,13 +4647,14 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
                             c for c in book.formulas if c != mine and c[0] == mine[0] and c[2] == mine[2] and row_name(book, c) == row_name(book, mine)
                             and isinstance(v := plain_result(vals.get(c)), (int, float)) and isinstance(prior, (int, float)) and prior and abs(v - prior) <= 1e-9 * abs(prior)]
                         other = other or bool(twins)
-                        calm = (isinstance(result, str) or not isinstance(prior, (int, float)) or not prior or 0.1001 < result / prior < 9.99) and not any(
+                        swapped = mine[0] not in old.sheets and replaced_sheet(old, book, mine[0])
+                        calm = not swapped and (isinstance(result, str) or not isinstance(prior, (int, float)) or not prior or 0.1001 < result / prior < 9.99) and not any(
                             x in book.formulas and book.refs(x)[1] for x in [mine, *book.upstream([mine])])      # 桁が変わった、INDIRECT などで追えないときは、必ず聞く
-                        if (calm and near and not names_ and not other and new == t and not any(formula_of(ch[c][0]) or formula_of(ch[c][1]) for c in near) and {c[0] for c in near} <= plain_only
+                        if (calm and near and not names_ and not other and not unsure(old, book, was_at) and new == t and not any(formula_of(ch[c][0]) or formula_of(ch[c][1]) for c in near) and {c[0] for c in near} <= plain_only
                                 and not {c[0] for c in near} & shift.keys() and countable(result)):
                             p.rewrite.append((i.id, t, answer(mine, result)))      # 式は同じで、もとの数だけが変わった
                             continue
-                        why = ("式を変えた影響" if any(formula_of(ch[c][0]) or formula_of(ch[c][1]) for c in near) or names_ else
+                        why = (f"シート「{renamed_sheets(old, book)[mine[0]]}」が無くなり「{mine[0]}」が増えた。前の数字は「{renamed_sheets(old, book)[mine[0]]}」のもので、ok と答えると「{mine[0]}」の数字として覚え直す" if swapped else "式を変えた影響" if any(formula_of(ch[c][0]) or formula_of(ch[c][1]) for c in near) or names_ else
                                "式は変えていないが、もとの値が変わって、符号か桁が変わった" if near and not calm and new == t and {c[0] for c in near} <= plain_only else
                                "行や値が増えた・消えた・文字になった影響。式の範囲から外れた行が無いかも見る" if near else "式は変わっていない。日付か、たどれない参照（INDIRECT など）の影響")
                         at = a1(was_at) + (f"（今は {a1(mine)}）" if mine != was_at else "")

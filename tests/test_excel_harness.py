@@ -5239,3 +5239,83 @@ def test_count_of_text_results_is_updated_without_asking(tmp_path, monkeypatch, 
     write_book({**base, **{f"表!C{r}": 55 * unit for r in range(2, 12)}})
     capsys.readouterr()
     assert h.main(["done", "目標を変えた"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_known_number_behind_a_new_function_stays_true_with_today(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    base = {**bill(ITEMS), "計!A1": "引いた値", "計!B1": "=IFERROR(_xlfn.XLOOKUP(20,明細!C2:C4,明細!B2:B4),0)", "計!A2": "今日", "計!B2": "=TODAY()"}
+    real = h.values
+    monkeypatch.setattr(h, "values", lambda *a, **k: ((lambda v, how: ({**v, ("計", 1, 2): 605}, how) if v else (v, how))(*real(*a, **k))))      # Excel が計算して保存したブックの代わり
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "計!B1"]) == 0
+    monkeypatch.setattr(h, "values", real)
+    for k in (1, 2, 3):
+        write_book({**base, "計!A5": f"メモ{k}"})
+        capsys.readouterr()
+        assert h.main(["done", f"メモ{k}"]) == 0, capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "605（変わらない）" in out, out
+
+
+def by_month(kind, order=None):
+    """月（日付・年・番号）ごとの表。合計の行は無い。"""
+    a, b = [812, 455, 690, 530, 775, 610, 890, 480, 720, 655, 840, 500], [540, 330, 410, 380, 470, 450, 560, 350, 430, 480, 520, 390]
+    key = {"日付": lambda k: datetime.datetime(2025 + (k > 8), (k + 3) % 12 + 1, 1), "年": lambda k: 2010 + k, "番号": lambda k: k + 1}[kind]
+    rows = [(key(k), a[k], b[k]) for k in range(12)]
+    return {"表!A1": kind, "表!B1": "入", "表!C1": "出", "表!D1": "差", **{f"表!{c}{r}": v for r, x in enumerate([rows[k] for k in order or range(12)], 2) for c, v in zip("ABC", x)}, **{f"表!D{r}": f"=B{r}-C{r}" for r in range(2, 14)}}
+
+
+@needs_office
+@pytest.mark.parametrize("kind", ["日付", "年", "番号"])
+def test_rows_named_by_date_or_year_are_followed(tmp_path, monkeypatch, capsys, kind):
+    monkeypatch.chdir(tmp_path)
+    write_book(by_month(kind))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "表!D2", "表!D3", "表!D4", "表!D5", "表!D6"]) == 0
+    known = lambda: {t.split(" = ")[0]: float(t.split(" = ")[1]) for i in h.read_spec(Path("."))[1] for t in i.tests}
+    assert known() == {"表!D2": 272, "表!D3": 125, "表!D4": 280, "表!D5": 150, "表!D6": 305}
+    write_book(by_month(kind, range(11, -1, -1)))      # 新しいものを上に
+    capsys.readouterr()
+    assert h.main(["done", "新しい順にした"]) == 0, capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert known() == {"表!D13": 272, "表!D12": 125, "表!D11": 280, "表!D10": 150, "表!D9": 305} and out.count("（変わらない）") == 5 and {"日付": "2025-04", "年": "2010", "番号": "（1・差）"}[kind] in out, out
+    order = sorted(range(12), key=lambda k: k * 7 % 12)      # 順がばらばら
+    write_book(by_month(kind, order))
+    capsys.readouterr()
+    assert h.main(["done", "別の順にした"]) == 0, capsys.readouterr().out
+    assert known() == {f"表!D{order.index(k) + 2}": v for k, v in enumerate((272, 125, 280, 150, 305))}
+
+
+@needs_office
+def test_amounts_at_the_left_edge_are_not_names(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    base = {"表!A1": "数", "表!B1": "値", "表!C1": "計", **{f"表!A{r}": v for r, v in enumerate((120, 45, 300, 81), 2)}, **{f"表!B{r}": r * 3 for r in range(2, 6)}, **{f"表!C{r}": f"=A{r}*B{r}" for r in range(2, 6)}}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "表!C3"]) == 0
+    write_book({**base, "表!A3": 50})
+    assert h.main(["done", "数を直した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_month_sheet_swapped_for_a_new_one_is_asked(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    month = lambda m: {f"{m}月!A1": "日", f"{m}月!B1": "数", **{f"{m}月!A{r}": datetime.date(2026, m, r) for r in range(2, 10)}, **{f"{m}月!B{r}": m * 100 + r * r for r in range(2, 10)}, f"{m}月!A10": "計", f"{m}月!B10": "=SUM(B2:B9)"}
+    write_book({**month(9), **month(10), **month(11)})
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "9月!B10", "11月!B10"]) == 0
+    write_book({**month(10), **month(11), **month(12)})
+    capsys.readouterr()
+    assert h.main(["done", "9月を消して12月を足した"]) == 1
+    out = capsys.readouterr().out
+    assert "シート「9月」が無くなり「12月」が増えた" in out and "12月!B10" in out and "聞かずに覚え直した" not in out, out
+
+
+@needs_office
+def test_changed_known_numbers_come_first(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    base = {"表!A1": "名", "表!B1": "数", "表!C1": "倍", **{f"表!A{r}": f"n{r}" for r in range(2, 18)}, **{f"表!B{r}": r * 5 for r in range(2, 18)}, **{f"表!C{r}": f"=B{r}*2" for r in range(2, 18)}}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", *(f"表!C{r}" for r in range(2, 18))]) == 0
+    write_book({**base, "表!B17": 90})
+    capsys.readouterr()
+    assert h.main(["done", "直した"]) == 0
+    assert "表!C17（n17・倍）: 170 → 180（" in (out := capsys.readouterr().out) and "ほか 4 個" in out, out
