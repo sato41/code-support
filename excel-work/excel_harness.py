@@ -169,7 +169,7 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
 IN_XLSX = "済んだら done \"本人の変更\" で取り込み、変わった所を見てから直す。"
 IN_PY = "済んだら impact が止まって本人の変更を出すので、それを .py に移し、{book} を別の場所へ移してから impact をやり直す。"
 KEEP = "openpyxl の普通の読み書きで消える。直すコードの先頭に `import {stem}` と書くと残る"
-KEEP_UNDER = KEEP + "。結合し直すときは、merge_cells でなく ws.merged_cells.add('A1:B1') を使う"
+KEEP_UNDER = KEEP + "。結合し直すときは、先に ws.unmerge_cells で古い結合を解き、merge_cells でなく ws.merged_cells.add('A1:B1') を使う"
 KEEP_SPILL = KEEP + "。式を変えるときは ws['A1'].value.text を書き換える"
 HOW_XLSX = "Excel を直す。openpyxl で開いて保存すると、ピボット・一部の入力規則などが落ちることがある（check が見つける）。図形は done が戻す。グラフの文字が「None」に変わる不具合は、done が直す（save だけを使うときは、先に python " + Path(__file__).name + " fix を動かす）。\n   結合したセルの下に隠れた値は、" + KEEP_UNDER + "。\n   " + "スピルの式の印は、" + KEEP_SPILL + "。\n   " + '空の文字（""）が入ったセルとふりがなも、' + KEEP + "。"
 SPEC_HELP = """<!-- この設計書は道具が書く。空のままでよい。「内容」や「入力の候補」を、本人に聞いて埋めない。
@@ -1067,6 +1067,39 @@ def parts(path: Path) -> collections.Counter:
     return out
 
 
+def repair_forms(book: Book) -> list[str]:
+    """openpyxl はそのまま保存するが、Excel が開くときに修復を求める（結合や規則が消える）形。"""
+    out, boxes = [], collections.defaultdict(list)
+    for b, t in book.layout:
+        if t.startswith("結合 "):
+            boxes[b[0]].append((b, "結合"))
+    for t in book.tables.values():
+        boxes[t[0][0]].append((t[0], "テーブル"))
+    for s, had in boxes.items():
+        seen: dict[tuple[int, int], tuple] = {}
+        told = set()
+        for b, kind in sorted(had, key=lambda x: (x[1] == "結合", x[0])):
+            for r in range(b[1], min(b[3], b[1] + 5000) + 1):
+                for k in (range(b[2], b[4] + 1) if r in (b[1], b[3]) or b[4] - b[2] < 60 else (b[2], b[4])):
+                    other = seen.setdefault((r, k), (b, kind))
+                    if other[0] != b and (other, b) not in told:
+                        told.add((other, b))
+                        fix = f"古いほうを ws.unmerge_cells('{box_text(other[0]).rpartition('!')[2]}') などで解く" if other[1] == kind == "結合" else "テーブルの中では結合できない。結合を解くか、テーブルの範囲を直す" if "結合" in (other[1], kind) else "テーブルの範囲を直す"
+                        out.append(f"{other[1]} {box_text(other[0])} と {kind} {box_text(b)} が重なっている（{fix}）")
+    out += [f"シート名「{short(s, 40)}」が31文字を超えている" for s in book.sheets if len(s) > 31]
+    for k, v in book.rules.items():
+        if (m := re.match(r'list "([^"]*)"', v)) and len(m[1]) > 255:
+            out.append(f"入力規則 {k[0]}!{k[1]} の選択肢が、合わせて255文字を超えている（選択肢をセルに並べて、その範囲を見る）")
+    with zipfile.ZipFile(book.path) as z:
+        for n in z.namelist():
+            if not re.match(r"xl/(?:worksheets|drawings|charts)/[^/]+\.xml$", n):
+                continue
+            ids = set(re.findall(rb'\br:(?:id|embed|link|pict)="([^"]+)"', z.read(n)))
+            if ids and (lost := {x.decode("utf-8", "replace") for x in ids} - set(rels_of(z, n))):
+                out.append(f"{n} の中に、行き先の無い参照 {'・'.join(sorted(lost)[:3])} がある（画像・グラフ・リンクのどれかが欠けている）")
+    return out
+
+
 CHART = re.compile(r"xl/(?:charts/chart|drawings/drawing)[^/]*\.xml")
 NONE_TEXT = re.compile(rb"<((?:\w+:)?t)((?: [^>]*)?)>None</(?:\w+:)?t>")
 
@@ -1452,7 +1485,7 @@ def keep_looks(raw: bytes, now: bytes) -> bytes:
         path = "/".join(C_NS + x for x in at.split("/")) if at else "."
         p, q = a.find(path), b.find(path)
         for n in names:
-            if p is None or q is None or (x := p.find(C_NS + n)) is None or q.find(C_NS + n) is not None or n == "autoTitleDeleted" and q.find(f"{C_NS}title") is not None:
+            if p is None or q is None or (x := p.find(C_NS + n)) is None or b"embed=" in ET.tostring(x) or q.find(C_NS + n) is not None or n == "autoTitleDeleted" and q.find(f"{C_NS}title") is not None:
                 continue
             after = set(order[at][order[at].index(n) + 1:])
             q.insert(next((k for k, y in enumerate(q) if y.tag.replace(C_NS, "") in after), len(q)), copy.deepcopy(x))
@@ -1491,7 +1524,9 @@ def put_back_charts(old: Path, new: Path) -> int:
                 if hit:
                     left.remove(hit)
                     data = re.sub(rb"<c:userShapes\b[^>]*/>|<c:externalData\b.*?</c:externalData>|<c:externalData\b[^>]*/>", b"", hit[0], flags=re.S)
-                    if hit[2] != refs:
+                    if re.search(rb'\br:(?:id|embed|link)="', data):      # 画像で塗った所など。画像の部品は落ちているので、そのままは戻せない
+                        data = keep_looks(hit[0], raw)
+                    elif hit[2] != refs:
                         old_refs = [html.unescape(m[2].decode("utf-8")) for m in CHART_F.finditer(data)]
                         if old_refs != hit[2] or len(refs) != len(old_refs):
                             data = keep_looks(hit[0], raw)
@@ -2120,8 +2155,8 @@ def left_behind(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Ce
     @functools.lru_cache(maxsize=None)
     def stayed(x: Cell) -> bool:
         """見ている表の列がずれて、隣の式と同じ形になっただけ。見出しも行の名前も、元の番地のまま。"""
-        return (x in new.formulas and x[0] in old.sheets and gone[x] in old.formulas and head_name(old, x) == head_name(new, x) != "" and head_name(old, x) != head_name(old, gone[x])
-                and row_name(old, x) == row_name(new, x))
+        return (x in new.formulas and x[0] in old.sheets and gone[x] in old.formulas and head_name(old, x) == head_name(new, x) and row_name(old, x) == row_name(new, x)
+                and (head_name(old, x), row_name(old, x)) != (head_name(old, gone[x]), row_name(old, gone[x])))
     if gone:
         for c, f in new.formulas.items():
             if c not in ch and c in old.formulas:
@@ -2428,6 +2463,17 @@ def alike(b: Book, s: str, t: str) -> bool:
     return len(mine) >= 2 and sum(b.cells.get((s, *k)) == v for k, v in mine) * 2 >= len(mine)
 
 
+def same_heads(b: Book, s: str, t: str) -> bool:
+    """2枚のシートの見出しの行（文字が2つ以上並ぶ、いちばん上の行）が同じか。明細の中身が月ごとに違っても、写したシートだと分かる。"""
+    def heads(x: str) -> tuple:
+        lines = collections.defaultdict(dict)
+        for c in b.pick([(x, 1, 1, 15, MAX_COL)]):
+            if text_at(b, c):
+                lines[c[1]][c[2]] = text_at(b, c)
+        return next(((r, tuple(sorted(v.items()))) for r, v in sorted(lines.items()) if len(v) > 1), ())
+    return alike(b, s, t) or heads(s) == heads(t) != ()
+
+
 def new_sheets(old: Book, new: Book) -> list[tuple[list[Cell], str]]:
     """足したシートのうち、同じ作りのシートは使われているのに、どこからも使われていないものと、写した元の参照が残っているもの。"""
     back, out = renamed_sheets(old, new), []
@@ -2449,7 +2495,43 @@ def new_sheets(old: Book, new: Book) -> list[tuple[list[Cell], str]]:
                     new.formulas.get((t, *c[1:])) == new.formulas[c] for t in same):
                 out.append(([c], f"{a1(c)} は、写した元と同じ「{hit}」を見ている（{short(new.formulas[c], 40)}）。見るシートを直さなくてよいか"))
                 break
+        added = [y for y in new.sheets if y not in old.sheets and y not in back and y != s]      # 明細と集計のように、2枚以上を一緒に写したとき
+        mate = {o: y for y in added for o in old.sheets if o in new.sheets and o not in same and same_heads(new, y, o)}
+        looked = {b[0] for c in cells if c in new.formulas for b in new.refs(c)[0]}
+        stale = [c for c in cells if c in new.formulas and any(b[0] in mate and mate[b[0]] in looked for b in new.refs(c)[0]) and any(new.formulas.get((t, *c[1:])) == new.formulas[c] for t in same)]
+        if stale:
+            hit = next(b[0] for b in new.refs(stale[0])[0] if b[0] in mate)
+            out.append((stale, f"{'、'.join(map(a1, stale[:3]))} は、写した元と同じ「{hit}」を見ている（ほかの式は「{mate[hit]}」を見ている）。直し忘れでないか"))
     return out
+
+
+def old_rows_left(old: Book, new: Book) -> list[str]:
+    """先月のシートを写して今月分を入れたとき、下に残った先月の行。"""
+    out, back = [], renamed_sheets(old, new)
+
+    def inputs(s: str) -> dict[int, dict[int, object]]:
+        got: dict[int, dict[int, object]] = collections.defaultdict(dict)
+        for c in new.pick([(s, 1, 1, MAX_ROW, MAX_COL)]):
+            if c not in new.formulas:
+                got[c[1]][c[2]] = new.cells[c]
+        return {r: x for r, x in got.items() if any(countable(v) for v in x.values())}
+    for s in new.sheets:
+        if s in old.sheets or s in back:
+            continue
+        mine = inputs(s)
+        for t in [t for t in new.sheets if t in old.sheets and same_heads(new, s, t)][-3:]:
+            was = inputs(t)
+            fresh = [r for r in sorted(mine) if mine[r] != was.get(r)]
+            if len(fresh) < 3:
+                continue
+            r, left = fresh[-1] + 1, []
+            while r in mine and mine[r] == was.get(r) and mine[r].keys() == mine[fresh[-1]].keys():
+                left.append(r)
+                r += 1
+            if left:
+                out.append(f"足したシート「{s}」の {left[0]}{f'〜{left[-1]}' if len(left) > 1 else ''} 行が、写した元の「{t}」と同じ中身のまま。前の行が残っていないかを見る")
+                break
+    return out[:3]
 
 
 def bare_copies(old: Book, new: Book) -> list[str]:
@@ -2623,6 +2705,24 @@ def odd_changes(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Ce
         box = (s, 1, k, MAX_ROW, k)
         if collections.Counter(repr(old.cells[c]) for c in old.pick([box])) == collections.Counter(repr(new.cells[c]) for c in new.pick([box])):      # 並べ替え
             continue
+        pairs = [(c, new.cells[c] / old.cells[c]) for c in cells if is_number(old.cells.get(c)) and is_number(new.cells.get(c)) and old.cells[c]]
+        added_ = collections.Counter(round(new.cells[c] - old.cells[c], 9) for c, _ in pairs)
+        plus = len(pairs) >= 5 and added_.most_common(1)[0][1] * 5 >= len(pairs) * 4      # 全員に5点足した、など
+        if plus and len(added_) > 1:
+            step = added_.most_common(1)[0][0]
+            far = [c for c, _ in pairs if round(new.cells[c] - old.cells[c], 9) != step]
+            out.append(f"ほとんどは {step:+g} なのに、違う増え方: " + "、".join(f"{a1(c)}{label(new, c)} {result_text(old.cells[c])} → {result_text(new.cells[c])}" for c in far[:4]) + (f" ほか {len(far) - 4}" if len(far) > 4 else "") + "。よいかを見る")
+        if len(pairs) >= 5 and not plus and abs((rate := sorted(x for _, x in pairs)[len(pairs) // 2]) - 1) > 0.001:
+            far = [c for c, _ in pairs if abs(new.cells[c] - old.cells[c] * rate) > max(1 if abs(old.cells[c]) >= 20 else 0.5, abs(old.cells[c] * rate) * 0.03)]
+            if len(far) * 5 <= len(pairs):      # 大半が同じ倍率
+                if far:
+                    out.append(f"ほとんどは約 {rate:.4g} 倍なのに、違う倍率: " + "、".join(f"{a1(c)}{label(new, c)} {result_text(old.cells[c])} → {result_text(new.cells[c])}" for c in far[:4]) + (f" ほか {len(far) - 4}" if len(far) > 4 else "") + "。桁や数を見る")
+                top, end = min(c[1] for c, _ in pairs), max(c[1] for c, _ in pairs)
+                while (s, end + 1, k) in new.cells and (s, end + 1, k) not in new.formulas:
+                    end += 1
+                same_ = [c for c in new.pick([(s, top, k, end, k)]) if c not in new.formulas and new.cells[c] == old.cells.get(c) and (is_number(new.cells[c]) and new.cells[c] or isinstance(new.cells[c], str) and re.fullmatch(r"[¥￥]?\d[\d,]*(?:\.\d+)?円?", new.cells[c].strip()))]
+                if same_ and len(same_) * 2 <= len(pairs):
+                    out.append(f"{get_column_letter(k)} 列をまとめて約 {rate:.4g} 倍にしたのに、変わっていない行: " + "、".join(f"{a1(c)}{label(new, c)} {short(new.cells[c], 20)}" for c in same_[:4]) + (f" ほか {len(same_) - 4}" if len(same_) > 4 else "") + "。抜けていないかを見る")
         kinds = collections.defaultdict(list)
         for c in cells:
             kinds["式にした" if c in new.formulas and c in old.cells else way(old.cells.get(c), new.cells.get(c))].append(c)
@@ -2854,6 +2954,9 @@ def stops_short(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Ce
     """新しく書いた式の範囲が表の途中で切れているものと、新しい計算の列が表の最後まで届いていないもの。"""
     came, out = set(gone.values()), []
     fresh = [c for c in ch if c in new.formulas and c not in came and (c not in old.formulas or set(new.refs(c)[0]) != set(old.refs(c)[0]))]
+    back = renamed_sheets(old, new)
+    like = {s: [back[s]] if s in back else [t for t in new.sheets if t in old.sheets and alike(new, s, t)] for s in {c[0] for c in fresh} if s not in old.sheets}
+    fresh = [c for c in fresh if not any((t, *c[1:]) in old.formulas and bare(old, (t, *c[1:])) & bare(new, c) for t in like.get(c[0], []))]
     if not fresh or len(fresh) > 5000:
         return []
     starts, ends = set(), set()
@@ -2879,7 +2982,7 @@ def stops_short(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Ce
                 continue
             beside = [x for x in ((c[0], c[1] + 1, c[2]), (c[0], c[1] - 1, c[2]), (c[0], c[1], c[2] + 1), (c[0], c[1], c[2] - 1)) if x in new.formulas]
             for x, y, edge in (((s, r2 + 1, k), (s, r2, k), starts), ((s, r1 - 1, k), (s, r1, k), ends)):
-                if x[1] < 1 or x == c or not kind(x) or kind(x) != kind(y) or x in edge or any(inside(x, q) and q[2::2] == (k, k2) and not (q[1] <= r1 and q[3] >= r2) for g in beside for q in new.refs(g)[0]):
+                if x[1] < 1 or x == c or any(q[1:3] == q[3:5] and inside(x, q) for q in new.refs(c)[0]) or not kind(x) or kind(x) != kind(y) or x in edge or any(inside(x, q) and q[2::2] == (k, k2) and not (q[1] <= r1 and q[3] >= r2) for g in beside for q in new.refs(g)[0]):
                     continue
                 if TOTAL.search(row_name(new, x)) or kind(x) == "文字" and (edge is ends or TOTAL.search(new.cells[x]) or "数" not in looks(*x)) or edge is ends and looks(*x) != looks(*y):
                     continue
@@ -3169,17 +3272,32 @@ def show_changes(ch: dict[Cell, tuple], limit: int, book: Book | None = None, si
     found = [(m, f"{box_text(b)}{f'（{len(m)}セル）' if len(m) > 1 else label(book, m[0]) if book else ''}: {two(*ch[m[0]])}") for b, m in groups(ch, kind)]
     if len(found) <= limit + 2:
         return [x for _, x in found]
-    lots: dict[tuple, list[str]] = collections.defaultdict(list)      # 省くときも、どの列がどう変わったかは、必ず1つずつ見せる（巻き添えで変わったセルを隠さない）
+    lots: dict[tuple, list[tuple[Cell, str]]] = collections.defaultdict(list)      # 省くときも、どの列がどう変わったかは、必ず見せる（巻き添えで変わったセルを隠さない）
+    shapes: dict[tuple, set] = collections.defaultdict(set)
+    fx = lambda c: formula_of(ch[c][1]) or formula_of(ch[c][0])
+    for m, _ in found:
+        if fx(m[0]):
+            shapes[m[0][0], m[0][2]].add(pattern(fx(m[0]), m[0][1], m[0][2]))
+
+    def how(c: Cell) -> str:      # 式は、形の違うものを「同じ変わり方」にまとめない。1つずつ形が違う列では、見ているシートと関数で分ける
+        if not fx(c):
+            return way(*ch[c])
+        return pattern(fx(c), c[1], c[2]) if len(shapes[c[0], c[2]]) <= 4 else re.sub(r"\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?", "#", fx(c))
     for m, x in found:
-        a, b = ch[m[0]]
-        lots[m[0][0], m[0][2], "式" if formula_of(a) or formula_of(b) else way(a, b)].append(x)
+        lots[m[0][0], m[0][2], how(m[0])].append((m[0], x))
     room = max(limit + 6, 14)
-    few = sorted(lots, key=lambda k: len(lots[k]))[:room] if len(lots) > room else list(lots)      # 多すぎるときは、数の少ないものを先に残す
-    rows = []
-    for k in (k for k in lots if k in set(few)):
-        n = 2 if len(lots[k]) == 2 and len(lots) * 2 <= room else 1
-        rows += [*lots[k][:n - 1], lots[k][n - 1] + (f"  …同じ列に、同じ変わり方がほか {len(lots[k]) - n} か所（{lots[k][-1].split(":")[0].split("（")[0]} まで）" if len(lots[k]) > n else "")]
-    left = sum(len(lots[k]) for k in lots.keys() - set(few))
+    few = set(sorted(lots, key=lambda k: len(lots[k]))[:room] if len(lots) > room else lots)      # 多すぎるときは、数の少ないものを先に残す
+    n, rows = 4 if len(few) <= 3 else 3 if len(few) <= 5 else 2 if len(few) <= 8 else 1, []
+    for k in (k for k in lots if k in few):
+        had = lots[k]
+        first = 1 if book and len(had) > n and n < 4 and text_at(book, had[0][0]) and not head_name(book, had[0][0]) else 0      # 見出しより、中身の行を見本にする
+        turn = [x for x in range(first + 1, len(had)) if ch[had[x][0]][1] != ch[had[x - 1][0]][1]] if len(had) > n > 1 else []      # 値が変わる所。1行ずれて埋めたときに、違いが出る
+        pick = [turn[len(turn) * x // (n - 1)] for x in range(n - 1)] if len(turn) >= n else []
+        at = list(range(len(had))) if len(had) <= n else sorted({first, *pick}) if pick else sorted({first, *((1, len(had) // 2, len(had) - 1) if n == 4 else (len(had) // 2, len(had) - 1) if n == 3 else (len(had) - 1,) if n == 2 else ())})
+        rows += [had[x][1] for x in at]
+        if len(had) > len(at):
+            rows[-1] += f"  …同じ列に、同じ変わり方がほか {len(had) - len(at)} か所" + (f"（{a1(had[-1][0])} まで）" if at[-1] < len(had) - 1 else "")
+    left = sum(len(lots[k]) for k in lots.keys() - few)
     return [*rows, (f"…ほか {left} か所。" if left else "") + f"全部は diff {since}--all"]
 
 
@@ -3819,6 +3937,7 @@ def ok(p: Project, book: Book, refs: list[str], was: str | None = None) -> int:
         place(p, new, at or c, follow, first)
         p.write_state()
         learned = True
+        p.learned = [*getattr(p, "learned", []), r]
         print(f"覚えた: {cell_name(c)}{label(book, c)} = {result_text(known[c])}")
         if old and not was and at and renamed(p.base_book, book, at, c):
             print(f"  前に覚えていた{label(p.base_book, at)}は、これからは見張らない。続けて見張るなら ok 今の場所 で覚える")
@@ -3884,7 +4003,7 @@ def finish_restored(p: Project, book: Book, back: dict, message: str) -> int:
             lost.append(f"{a1(at)}{label(then, at)}")
     _, items = read_spec(p.root)
     if lost:
-        print(f"戻した中身には無いので、覚えていた数字を忘れた: {'、'.join(lost[:5])}")
+        print(f"戻した中身には無いので、覚えていた数字を忘れた: {'、'.join(lost[:12])}{f' ほか {len(lost) - 12} 個' if len(lost) > 12 else ''}")
     rows = result_changes(p, book, items, p.vals)[0] if p.vals is not None else []
     for i in review_items(p, items, book):
         p.state["confirmed"].setdefault(i.id, []).append(confirmation(i, items, book, message, datetime.datetime.now().strftime("%Y-%m-%d %H:%M")))
@@ -4490,6 +4609,8 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     if easy and (torn := [x for x in book.bad_tables if p.newborn or x not in old.bad_tables]):
         ng.append(f"テーブル（Ctrl+T の表）の見出しと列名が合っていない: {'、'.join(torn[:3])}。Excel が開くときに修復を求める。見出しは、重ならない文字にする（空や数は使えない）。"
                   f"列を足したなら表の範囲（ws.tables[名前].ref）も直し、先頭に import {MODULE} と書いたコードで保存し直すと、列名がそろう")
+    if easy and (torn := repair_forms(book)) and (torn := [x for x in torn if p.newborn or x not in set(repair_forms(old))]):
+        ng.append(f"このまま渡すと、Excel が開くときに修復を求める: {'、'.join(torn[:4])}")
     if broken := [k[1] for k, v in book.names.items() if "#REF!" in v]:
         warn.append(f"壊れた名前の定義: {'、'.join(broken[:5])}")
     loops = book.loops()
@@ -4603,7 +4724,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             ng.append(f"数や日付が、文字として入っている: {some(wrong)}（例: {short(book.cells[wrong[0]], 20)}）。合計などに入らないので、数か日付で入れ直す（「円」などは表示形式で付ける）")
         if bad_size := [c for c in book.formulas if c in ch and uneven(book, c)]:
             ng.append(f"SUMIFS などで、範囲の大きさがそろっていない: {some(bad_size)}。Excel ではエラーになる（IFERROR で隠れる）。同じ行数にそろえる")
-        for text in reversed(links_off(old, book) + lost_rows(old, book, ch) + odd_changes(old, book, ch, gone) + looks_changed(old, book, ch) + bare_copies(old, book)):
+        for text in reversed(links_off(old, book) + lost_rows(old, book, ch) + odd_changes(old, book, ch, gone) + looks_changed(old, book, ch) + old_rows_left(old, book) + bare_copies(old, book)):
             warn.insert(0, text)
         slipped, grown = not_followed(old, book, ch)
         doubts += slipped
@@ -4863,7 +4984,10 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
                     kinds = "、".join(f"{k} {n}" for k, n in collections.Counter(vals[c] for c in was).items())
                     warn.append(f"前の版から同じエラー値のままの式 {len(was)} 個（{kinds}）: {some(was)}。新しく出たものではないので止めない")
                     bad = [c for c in bad if c not in set(was)]
-            if len(bad) > len(fine):
+            odd_names = {c for cells in strange.values() for c in cells}
+            if len(bad) > len(fine) and "LibreOffice" in how and odd_names and set(bad) - set(fine) <= odd_names | set(book.dependents(odd_names)):
+                un.append(f"Excel の追加機能と見える関数の式と、その影響先 {len(bad) - len(fine)} 個: {some(set(bad) - set(fine))}")
+            elif len(bad) > len(fine):
                 ng.append(f"新しく出たエラー値の式 {len(bad) - len(fine)} 個（{how}）: {some(set(bad) - set(fine))}。"
                           f"出てよい場所なら {SPEC} に「- エラー可: 範囲」を書く。Excel の追加機能の関数など、ここでだけ出るエラーなら、本人に Excel で開いて上書き保存してもらい、そのブックでもう一度 done")
             if fine:
@@ -5710,7 +5834,7 @@ def command(a: argparse.Namespace) -> int:
             for i in review_items(p, read_spec(root)[1], book):
                 p.state["confirmed"].setdefault(i.id, []).append(confirmation(i, read_spec(root)[1], book, "本人が合っていると言った", datetime.datetime.now().strftime("%Y-%m-%d %H:%M")))
             p.state.pop("placed", None)
-            old, n = p.results(), p.save("本人が合っていると言った数字を覚えた: " + "、".join(a.cells), "合格", [])
+            old, n = p.results(), p.save("本人が合っていると言った数字を覚えた: " + "、".join(getattr(p, "learned", None) or a.cells), "合格", [])
             if old is not None:
                 p.keep_results(book, {c: v for c, v in old.items()})
         elif not code and p.dirty():

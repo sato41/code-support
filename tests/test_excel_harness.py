@@ -5636,3 +5636,223 @@ def test_filter_not_extended_over_new_rows_is_only_told(tmp_path, monkeypatch, c
     make_("abcdefg", 6)
     capsys.readouterr()
     assert h.main(["done", "足した"]) == 0 and "届いていない: 絞り込み 表!A1:B6" in (out := capsys.readouterr().out), out
+
+
+@needs_office
+def test_log_names_only_the_numbers_really_learned(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({**bill(ITEMS), "控え!A1": "日", "控え!B1": "=TODAY()-40000"})
+    assert h.main(["brief", "x"]) == 0
+    total = f"明細!D{len(ITEMS) + 2}"
+    assert h.main(["ok", total, "控え!B1"]) == 0
+    capsys.readouterr()
+    assert h.main(["log"]) == 0
+    line = next(x for x in capsys.readouterr().out.splitlines() if "数字を覚えた" in x)
+    assert total in line and "控え" not in line, line
+
+
+@needs_office
+def test_overlapping_merges_are_stopped(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def make_(rows, merges):
+        write_book({"表!A1": "分類", "表!B1": "品", "表!C1": "数", **{f"表!A{r}": g for r, (g, _, _) in enumerate(rows, 2) if g}, **{f"表!B{r}": n for r, (_, n, _) in enumerate(rows, 2)}, **{f"表!C{r}": v for r, (_, _, v) in enumerate(rows, 2)}, f"表!A{len(rows) + 2}": "計", f"表!C{len(rows) + 2}": f"=SUM(C2:C{len(rows) + 1})"})
+        wb = openpyxl.load_workbook("book.xlsx")
+        for m in merges:
+            wb["表"].merged_cells.add(m)
+        wb.save("book.xlsx")
+    rows = [("食費", "a", 1), (None, "b", 2), (None, "c", 3), ("日用", "d", 4), (None, "e", 5), (None, "f", 6)]
+    make_(rows, ["A2:A4", "A5:A7"])
+    assert h.main(["brief", "x"]) == 0
+    more = [*rows[:3], (None, "新", 9), *rows[3:]]
+    make_(more, ["A2:A4", "A5:A7", "A2:A5", "A6:A8"])
+    capsys.readouterr()
+    assert h.main(["done", "食費に足した"]) == 1
+    out = capsys.readouterr().out
+    assert "結合 表!A2:A4 と 結合 表!A2:A5 が重なっている（古いほうを ws.unmerge_cells('A2:A4')" in out and "修復を求める" in out, out
+    make_(more, ["A2:A5", "A6:A8"])
+    assert h.main(["done", "食費に足した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+@pytest.mark.parametrize("kind", ["テーブル", "選択肢", "シート名"])
+def test_other_forms_that_excel_repairs_are_stopped(tmp_path, monkeypatch, capsys, kind):
+    from openpyxl.worksheet.datavalidation import DataValidation
+    from openpyxl.worksheet.table import Table
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    if kind == "テーブル":
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["明細"].add_table(Table(displayName="一覧", ref="A1:D4"))
+        wb.save("book.xlsx")
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    ws = wb["明細"]
+    if kind == "テーブル":
+        ws.merged_cells.add("A2:A3")
+        want = "テーブルの中では結合できない"
+    elif kind == "選択肢":
+        dv = DataValidation(type="list", formula1='"' + ",".join(["選択肢"] * 100) + '"')
+        dv.add("F2")
+        ws.add_data_validation(dv)
+        want = "255文字"
+    else:
+        wb.create_sheet("控え")["A1"] = 1
+        wb["控え"].title = "あ" * 33
+        want = "31文字"
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "直した"]) == 1 and want in (out := capsys.readouterr().out), out
+
+
+@needs_office
+def test_new_addin_formula_waits_for_excel(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    assert h.main(["brief", "x"]) == 0
+    write_book({**bill(ITEMS), "明細!F2": "=MYADDIN(1)", "明細!F3": "=F2*2"})
+    capsys.readouterr()
+    assert h.main(["done", "端末の値を足した"]) == 2
+    out = capsys.readouterr().out
+    assert "①" in out and "まだ、残る場所へ保存しない" not in out and "追加機能" in out, out
+
+
+@needs_office
+def test_chart_filled_with_a_picture_leaves_no_lost_reference(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    c = BarChart()
+    c.add_data(Reference(wb["明細"], min_col=2, min_row=1, max_row=4), titles_from_data=True)
+    wb["明細"].add_chart(c, "H2")
+    wb.save("book.xlsx")
+
+    def excel(files):
+        x = files["xl/charts/chart1.xml"].decode()
+        fill = ('<c:spPr xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<a:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></a:blipFill></c:spPr>')
+        files["xl/charts/chart1.xml"] = re.sub(r"</(\w+:)?plotArea>", lambda m: fill + m[0], x).encode()
+        files["xl/charts/_rels/chart1.xml.rels"] = b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>'
+        files["xl/media/image1.png"] = b"x"
+    repack("book.xlsx", excel)
+    set_app("book.xlsx", "Microsoft Excel")
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["C2"] = 11
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "直した"]) == 1 and "画像 1→0" in (out := capsys.readouterr().out) and "行き先の無い" not in out, out
+    assert h.main(["done", "直した", "--removed-ok", "画像は無くてよい"]) == 0, capsys.readouterr().out
+    assert "embed=" not in read_part("book.xlsx", "xl/charts/chart1.xml")
+
+
+@needs_office
+def test_filled_column_shows_its_rows_not_only_the_heading(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    base = {"名簿!A1": "名", "名簿!B1": "住所", "名簿!C1": "数", **{f"名簿!A{r}": f"人{r}" for r in range(2, 22)}, **{f"名簿!B{r}": f"{r}区" for r in range(2, 22)}, **{f"名簿!C{r}": r for r in range(2, 22)}, "名簿!A22": "計", "名簿!C22": "=SUM(C2:C21)"}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0
+    write_book({**base, "名簿!D1": "番号", **{f"名簿!D{r}": f"〒{r}" for r in range(2, 22)}})
+    capsys.readouterr()
+    assert h.main(["done", "番号を足した"]) == 0
+    out = capsys.readouterr().out
+    assert "番号" in out and "名簿!D2（2区・番号）: （空） → 〒2" in out and len(re.findall(r"  名簿!D\d+", out)) >= 4, out
+
+
+@needs_office
+def test_one_formula_left_on_the_old_pair_of_sheets_is_asked(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    items = lambda m: {f"{m}明細!A1": "店", f"{m}明細!B1": "数", **{f"{m}明細!A{r}": "東西南"[r % 3] for r in range(2, 12)}, **{f"{m}明細!B{r}": r * 7 for r in range(2, 12)}}
+    total = lambda m, last: {f"{m}集計!A1": "店", f"{m}集計!B1": "計", **{f"{m}集計!A{r}": x for r, x in zip((2, 3, 4), "東西南")}, **{f"{m}集計!B{r}": f"=SUMIF('{m}明細'!A2:A11,A{r},'{m}明細'!B2:B11)" for r in (2, 3, 4)}, f"{m}集計!A5": "合計", f"{m}集計!B5": "=SUM(B2:B4)", f"{m}集計!A6": "最大", f"{m}集計!B6": f"=MAX('{last}明細'!B2:B11)"}
+    write_book({**items("11月"), **total("11月", "11月")})
+    assert h.main(["brief", "x"]) == 0
+    new = {**items("12月"), **{f"12月明細!B{r}": r * 9 for r in range(2, 12)}}
+    write_book({**items("11月"), **total("11月", "11月"), **new, **total("12月", "11月")})
+    capsys.readouterr()
+    assert h.main(["done", "12月を足した"]) == 1 and "12月集計!B6 は、写した元と同じ「11月明細」を見ている" in (out := capsys.readouterr().out), out
+    write_book({**items("11月"), **total("11月", "11月"), **new, **total("12月", "12月")})
+    capsys.readouterr()
+    h.main(["done", "12月を足した"])
+    assert "直し忘れでないか" not in capsys.readouterr().out
+
+
+@needs_office
+def test_rows_of_last_month_left_below_are_told(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    month = lambda m, rows: {f"{m}!A1": "日", f"{m}!B1": "品", f"{m}!C1": "数", **{f"{m}!{c}{r}": v for r, x in enumerate(rows, 2) for c, v in zip("ABC", x)}, f"{m}!A20": "合計", f"{m}!C20": "=SUM(C2:C19)"}
+    nov, dec = [(f"11/{k}", f"品{k % 4}", k * 10) for k in range(1, 16)], [(f"12/{k}", f"品{k % 3}", k * 11) for k in range(1, 11)]
+    write_book(month("11月", nov))
+    assert h.main(["brief", "x"]) == 0
+    write_book({**month("11月", nov), **month("12月", dec + nov[10:])})
+    capsys.readouterr()
+    h.main(["done", "12月を足した"])
+    assert "足したシート「12月」の 12〜16 行が、写した元の「11月」と同じ中身のまま" in (out := capsys.readouterr().out), out
+
+
+@needs_office
+def test_rows_missed_by_a_price_rise_are_told(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    base = {"表!A1": "品", "表!B1": "値", **{f"表!A{r}": f"品{r}" for r in range(2, 22)}, **{f"表!B{r}": r * 100 for r in range(2, 22)}, "表!A22": "計", "表!B22": "=SUM(B2:B21)"}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0
+    up = {f"表!B{r}": round(r * 105) for r in range(2, 22)}
+    write_book({**base, **up, "表!B9": 900, "表!B14": 14700})
+    capsys.readouterr()
+    assert h.main(["done", "5%上げた"]) == 0
+    out = capsys.readouterr().out
+    assert "約 1.05 倍にしたのに、変わっていない行: 表!B9（品9・値） 900" in out and "違う倍率: 表!B14（品14・値） 1,400 → 14,700" in out, out
+    assert h.main(["restore", "1"]) == 0
+    write_book({**base, **up})
+    capsys.readouterr()
+    assert h.main(["done", "5%上げた"]) == 0 and "倍" not in (out := capsys.readouterr().out), out
+
+
+@needs_office
+def test_renaming_a_sheet_does_not_ask_about_its_own_formulas(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    make_ = lambda n: {f"{n}!A1": "項目", f"{n}!B1": "額", **{f"{n}!A{r}": x for r, x in enumerate(["入り", "材料", "人", "家", "残り"], 2)}, **{f"{n}!B{r}": v for r, v in enumerate([900, 100, 200, 300], 2)}, f"{n}!B6": "=B2-SUM(B3:B5)"}
+    write_book(make_("表"))
+    assert h.main(["brief", "x"]) == 0
+    write_book(make_("月の表"))
+    assert h.main(["done", "名前を変えた"]) == 0, capsys.readouterr().out
+    write_book({**make_("月の表"), **make_("次の月")})
+    capsys.readouterr()
+    h.main(["done", "写した"])
+    assert "続きの" not in (out := capsys.readouterr().out), out
+
+
+@needs_office
+def test_adding_the_same_points_to_all_is_not_a_rate(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    base = {"表!A1": "名", "表!B1": "点", **{f"表!A{r}": f"人{r}" for r in range(2, 22)}, **{f"表!B{r}": 40 + r * 2 for r in range(2, 22)}}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0
+    up = {f"表!B{r}": 45 + r * 2 for r in range(2, 22)}
+    write_book({**base, **up})
+    capsys.readouterr()
+    assert h.main(["done", "5点足した"]) == 0 and "倍" not in (out := capsys.readouterr().out) and "違う増え方" not in out, out
+    assert h.main(["restore", "1"]) == 0
+    write_book({**base, **up, "表!B9": 108})
+    capsys.readouterr()
+    code = h.main(["done", "5点ずつ足した"])
+    assert "違う増え方: 表!B9（人9・点） 58 → 108" in (out := capsys.readouterr().out) and code == 0, out
+
+
+@needs_office
+def test_column_filled_one_row_off_looks_different(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    kind = {"りんご": "果物", "みかん": "果物", "なす": "野菜", "米": "穀物"}
+    names = [list(kind)[k * 7 % 4 if k % 3 else k % 4] for k in range(24)]
+    base = {"表!A1": "日", "表!B1": "品", **{f"表!A{r}": f"{r}日" for r in range(2, 26)}, **{f"表!B{r}": n for r, n in enumerate(names, 2)}}
+    seen = []
+    for off in (0, 1):
+        Path(f"d{off}").mkdir()
+        monkeypatch.chdir(tmp_path / f"d{off}")
+        write_book(base)
+        assert h.main(["brief", "x"]) == 0
+        write_book({**base, "表!C1": "分類", **{f"表!C{r}": kind[names[max(0, r - 2 - off)]] for r in range(2, 26)}})
+        capsys.readouterr()
+        assert h.main(["done", "分類を足した"]) == 0
+        seen.append([x for x in capsys.readouterr().out.splitlines() if x.startswith("  表!C")])
+        monkeypatch.chdir(tmp_path)
+    assert seen[0] != seen[1] and all(f"（{n}・分類）: （空） → {kind[n]}" in "".join(seen[0]) for n in {re.search(r"（(\S+)・分類）", x)[1] for x in seen[0] if "・分類" in x}), seen
