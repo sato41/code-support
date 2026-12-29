@@ -212,7 +212,9 @@ def test_all_commands_stay_inside_work_folder(work, use_py):
     assert "途中の控え" in work.run("log", code=0).stdout
     spec.write_text("未保存の書きかけ\n", encoding="utf-8")
     work.run("restore", "1", code=0)
-    assert spec.read_bytes() == (work.dir / "history_0001_spec.md").read_bytes()
+    text = spec.read_text(encoding="utf-8")      # 覚えた数字だけは、戻しても引き継ぐ
+    assert "書きかけ" not in text and "控えのメモ" not in text and [x for x in text.splitlines() if "確認:" not in x] == [
+        x for x in (work.dir / "history_0001_spec.md").read_text(encoding="utf-8").splitlines() if "確認:" not in x]
     kept = [p for n, p in work.history().items() if re.fullmatch(r"replaced_\d.*_spec\.md", n)]
     assert [p.read_text(encoding="utf-8") for p in kept] == ["未保存の書きかけ\n"]
     assert all(p.is_file() for p in work.dir.iterdir())
