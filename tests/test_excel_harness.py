@@ -4133,3 +4133,121 @@ def test_chart_removed_by_request_stays_removed(tmp_path, monkeypatch, capsys):
     assert h.main(["done", "棒グラフを消した", "--removed-ok", "棒グラフはもう要らない"]) == 0, capsys.readouterr().out
     x = chart_xml()
     assert "lineChart" in x and "barChart" not in x and all(x.count(k) >= 1 for k in LOOKS)
+
+
+def follow_screen(capsys, message, tries=4):
+    """画面の案内だけに従って、仕上がるまで進める。使った了承の言葉を返す。"""
+    words = []
+    for _ in range(tries):
+        capsys.readouterr()
+        code = h.main(["done", message, *(["--removed-ok", "。".join(words)] if words else [])])
+        out = capsys.readouterr().out
+        if not code:
+            return words
+        if "よいと言ったら ok " in out:
+            assert h.main(["ok", *asked_cells(out)]) == 0, capsys.readouterr().out
+            return words
+        words += re.findall(r'--removed-ok "([^"]*はもう要らない)"', out)
+    raise AssertionError(out)
+
+
+@needs_office
+@pytest.mark.parametrize("drop", [1, 2, 3])
+def test_one_column_removed_while_all_totals_are_known(tmp_path, monkeypatch, capsys, drop):
+    monkeypatch.chdir(tmp_path)
+
+    def cells(cols):
+        out = {"予算!A1": "項目", **{f"予算!A{r}": x for r, x in enumerate(("会場", "料理", "花", "計"), 2)}}
+        for c, (name, v) in zip("BCD", cols):
+            out.update({f"予算!{c}1": name, **{f"予算!{c}{r}": x for r, x in enumerate(v, 2)}, f"予算!{c}5": f"=SUM({c}2:{c}4)"})
+        return out
+    cols = [("見積", (100, 200, 50)), ("実績", (120, 210, 40)), ("前年", (90, 180, 45))]
+    write_book(cells(cols))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "予算!B5", "予算!C5", "予算!D5"]) == 0
+    left = [c for k, c in enumerate(cols, 1) if k != drop]
+    write_book(cells(left))
+    words = follow_screen(capsys, "列を1つ消した")
+    assert len(words) == 1 and "BCD"[drop - 1] in words[0]
+    assert remembered() == [f"予算!{c}5 = {sum(v)}" for c, (_, v) in zip("BC", left)]
+
+
+@needs_office
+@pytest.mark.parametrize("drop", [0, 1, 2])
+def test_one_row_removed_while_all_rows_are_known(tmp_path, monkeypatch, capsys, drop):
+    monkeypatch.chdir(tmp_path)
+    data = {"記録!A1": "店", "記録!B1": "数", **{f"記録!A{r}": ("東", "西", "南")[r % 3] for r in range(2, 11)}, **{f"記録!B{r}": r * r for r in range(2, 11)}}
+
+    def cells(names):
+        return {**data, "集計!A1": "店", "集計!B1": "計", **{f"集計!A{r}": x for r, x in enumerate(names, 2)}, **{f"集計!B{r}": f"=SUMIF(記録!A:A,A{r},記録!B:B)" for r in range(2, len(names) + 2)}}
+    names = ["東", "西", "南"]
+    write_book(cells(names))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "集計!B2", "集計!B3", "集計!B4"]) == 0
+    was = dict(zip(names, (t.split(" = ")[1] for t in remembered())))
+    left = [x for k, x in enumerate(names) if k != drop]
+    write_book(cells(left))
+    follow_screen(capsys, "店を1つ消した")
+    assert remembered() == [f"集計!B{r} = {was[x]}" for r, x in enumerate(left, 2)]
+
+
+@needs_office
+def test_sections_with_the_same_subtotal_name_reversed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def cells(sections):
+        out, r = {"予算!A1": "区分", "予算!B1": "項目", "予算!C1": "額"}, 2
+        for name, v in sections:
+            for k, x in enumerate(v):
+                out.update({f"予算!A{r + k}": name if not k else None, f"予算!B{r + k}": f"{name}{k}", f"予算!C{r + k}": x})
+            out.update({f"予算!B{r + len(v)}": "小計", f"予算!C{r + len(v)}": f"=SUM(C{r}:C{r + len(v) - 1})"})
+            r += len(v) + 1
+        return {k: v for k, v in out.items() if v is not None}
+    sections = [("会場", (900, 400, 90)), ("衣装", (300, 200)), ("他", (30, 40))]
+    write_book(cells(sections))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "予算!C5"]) == 0
+    write_book(cells(sections[::-1]))
+    capsys.readouterr()
+    code, out = h.main(["done", "逆順にした"]), capsys.readouterr().out
+    assert code or remembered() == ["予算!C11 = 1390"], out
+    if code:
+        assert "予算!C11" in out and "--from 予算!C5" in out, out
+        assert h.main(["ok", "予算!C11", "--from", "予算!C5"]) == 0
+
+
+@needs_office
+def test_small_everyday_edits_do_not_ask(tmp_path, monkeypatch, capsys):
+    from openpyxl import load_workbook
+    monkeypatch.chdir(tmp_path)
+    write_book(FRUIT)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "明細!B5"]) == 0
+    write_book({**FRUIT, "明細!B3": 150, "明細!C3": "まとめ買い"})      # 額と、同じ行の備考
+    assert h.main(["done", "1行直した"]) == 0, capsys.readouterr().out
+
+    def merged(n):
+        write_book({**bill([(f"p{k}", k, 10) for k in range(1, n + 1)]), f"明細!A{n + 3}": "込み", f"明細!D{n + 3}": f"=D{n + 2}*2"})
+        wb = load_workbook("book.xlsx")
+        for r in (n + 2, n + 3):
+            wb["明細"].merge_cells(f"A{r}:C{r}")
+        wb.save("book.xlsx")
+    for x in [*Path(".").glob("history_*"), Path("spec.md"), Path("AGENTS.md")]:
+        x.unlink(missing_ok=True)
+    merged(4)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "明細!D6"]) == 0
+    merged(5)
+    assert h.main(["done", "1行足した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_new_kind_added_with_its_first_entry(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def cells(kinds, rows):
+        n = len(rows) + 1
+        out = {"記録!A1": "分類", "記録!B1": "数", **{f"記録!A{r}": a for r, (a, _) in enumerate(rows, 2)}, **{f"記録!B{r}": b for r, (_, b) in enumerate(rows, 2)}, "年間!A1": "分類", "年間!B1": "計"}
+        m = len(kinds) + 2
+        return {**out, **{f"年間!A{r}": k for r, k in enumerate(kinds, 2)}, **{f"年間!B{r}": f"=SUMIF(記録!A$2:A${n},A{r},記録!B$2:B${n})" for r in range(2, m)}, f"年間!A{m}": "計", f"年間!B{m}": f"=SUM(B2:B{m - 1})"}
+    rows = [("食費", 100), ("光熱", 200), ("食費", 300)]
+    write_book(cells(["食費", "光熱"], rows))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "年間!B4"]) == 0
+    write_book(cells(["食費", "光熱", "医療"], [*rows, ("医療", 50)]))
+    assert h.main(["done", "医療を足した"]) == 0, capsys.readouterr().out
+    assert remembered() == ["年間!B5 = 650"]

@@ -2093,7 +2093,8 @@ def not_followed(old: Book, new: Book, ch: dict[Cell, tuple]) -> tuple[list[tupl
                 got[c[1]].append((c[2], pattern(b.formulas[c], c[1], c[2]) if c in b.formulas else repr(b.cells[c])))
             return collections.Counter(tuple(sorted(x)) for x in got.values())
         return rows(old) == rows(new)
-    for kind, b in sorted(attached(old) & attached(new)):
+    now_ = attached(new)
+    for kind, b in sorted(attached(old) & now_):
         s = b[0]
         if s not in touched or s not in old.sheets:
             continue
@@ -2114,6 +2115,8 @@ def not_followed(old: Book, new: Book, ch: dict[Cell, tuple]) -> tuple[list[tupl
                 to = b
         if to[1:3] == b[1:3] and to[4] == b[4] and to[3] != b[3] and kind != "結合" and not new.pick_some([(s, b[3] + 1, b[2], max(to[3], b[3]), b[4])], 1) and not old.pick_some([(s, b[3], b[2], b[3], b[4])], 1):
             continue      # 余裕を持たせた範囲で、今も全部入っている
+        if (kind, to) in now_:      # 移った先に、もう付いている
+            continue
         if to != b and (kind != "印刷範囲" or to[3] > b[3] or to[4] > b[4]):
             moved.append(([(s, b[1], b[2])], f"行や列を足して中身が {box_text(to)} へ移ったのに、{'印刷' if kind == '印刷範囲' else kind + 'の'}範囲は {box_text(b)} のまま。直さなくてよいか"))
             continue
@@ -2371,6 +2374,9 @@ def routine(old: Book, new: Book, near: set[Cell], gone: dict[Cell, Cell], ch: d
             if was in old.formulas and (pattern(old.formulas[was], was[1], was[2]) == shape or grew(old, new, was, c, gone, ch)):
                 continue
             again = (c not in old.formulas or c in gone) and (c[0], shape) in shapes and filled(new, c)      # 足した行に、隣と同じ形の式を続けた。前からある式が変わったものは入れない
+            if not again and c not in old.formulas or c in gone:      # 隣の、範囲を伸ばした式と同じ形
+                again = again or any(x in new.formulas and pattern(new.formulas[x], x[1], x[2]) == shape and (y := back.get(x, x)) in old.formulas and grew(old, new, y, x, gone, ch)
+                                     for x in ((c[0], c[1] - 1, c[2]), (c[0], c[1] + 1, c[2]), (c[0], c[1], c[2] - 1), (c[0], c[1], c[2] + 1)))
             if not again and not (fresh and (c[0] in fresh or any(b[0] in fresh for b in new.refs(c)[0])) and bare(new, c) & plain_shapes and (c not in old.formulas or c in gone)):
                 return False
         elif in_column(new, c):      # 式の並ぶ列に、数を直接入れた
@@ -3090,7 +3096,8 @@ def ok(p: Project, book: Book, refs: list[str], was: str | None = None) -> int:
         tests_ = [(i, t) for i in items for t in i.tests if b and read_test(t)]
         hits = [(i, t) for i, t in tests_ if base_of(p, t)[0] == b[:3]] or [(i, t) for i, t in tests_ if read_test(t)[0][:3] == b[:3]]
         to = parse_ref(refs[0], None)
-        if len(refs) == 1 and to and any(where_now(p, book, gone, t) == to[:3] and read_test(t)[0][:3] == to[:3] and (i, t) not in hits for i, t in tests_):
+        if len(refs) == 1 and to and any(where_now(p, book, gone, t) == to[:3] and read_test(t)[0][:3] == to[:3] and (i, t) not in hits and not (base_of(p, t)[1] and went_to(p.base_book, book, base_of(p, t)[0])[1])
+                                         for i, t in tests_):
             print(f"{refs[0]} は、もう覚えている（場所が移ったのに合わせて、覚え直してある）")
             return 0
         if len(refs) != 1 or not hits:
@@ -3562,7 +3569,9 @@ def moved_away(old: Book, new: Book, vals: dict, a: Cell, b: Cell, prior) -> str
     at = a if a[0] in old.sheets else (renamed_sheets(old, new).get(a[0], a[0]), *a[1:])
     same = [c for c in sorted(new.formulas) if c != b and isinstance(v := plain_result(vals.get(c)), (int, float)) and isinstance(prior, (int, float)) and prior and abs(v - prior) <= 1e-9 * abs(prior)]
     same.sort(key=lambda c: (c[0] != b[0], c[2] != b[2], abs(c[1] - b[1])))
-    return (f"**名前が変わっている: 前は{label(old, at) or '（名前なし）'}、今は{label(new, b) or '（名前なし）'}。** 別の数字に替わったのなら、ok {cell_name(b)} とせず、移った先を ok 新しい場所 --from {cell_name(a)} で覚える"
+    head = (f"**名前が変わっている: 前は{label(old, at) or '（名前なし）'}、今は{label(new, b) or '（名前なし）'}。**" if renamed(old, new, a, b) else
+            f"**同じ名前の行がほかにもあり、前と同じ値はそちらにある。並べ替えで、別の行{label(new, b)}になっていないか。**")
+    return (f"{head} 別の数字に替わったのなら、ok {cell_name(b)} とせず、移った先を ok 新しい場所 --from {cell_name(a)} で覚える"
             + (f"（前と同じ値の式: {'、'.join(a1(c) + label(new, c) for c in same[:3])}）" if same else "") + "。")
 
 
@@ -4025,6 +4034,14 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             touched = {*ch, *book.dependents(set(ch))} if easy else set()
             words = collections.Counter(c[0] for c, (a, b) in ch.items() if isinstance(a, str) and isinstance(b, str) and c not in book.formulas)
 
+            used_ = old.used | book.used
+
+            def note(c: Cell) -> bool:
+                """どの式も見ていない、名前でも見出しでもない説明の文字か。"""
+                a, b = old.cells.get(c), book.cells.get(c)
+                return (c not in used_ and c not in old.formulas and c not in book.formulas and all(x is None or isinstance(x, str) and not countable(x) for x in (a, b))
+                        and bool(head_name(book, c)) and bool(row_name(book, c)) and not any(text_at(b_, c) and head_name(b_, (c[0], c[1] + 1, c[2])) and is_number(b_.cells.get((c[0], c[1] + 1, c[2]))) for b_ in (old, book)))
+
             def edited(c: Cell) -> bool:
                 """直接入れたセルが、同じ番地で、同じ種類の別の値になっただけか（数→数、時刻→時刻、「未着手」→「完了」のように列にもうある言葉）。"""
                 a, b = old.cells.get(c), book.cells.get(c)
@@ -4033,13 +4050,13 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
                 if countable(a) and countable(b) or all(isinstance(x, str) and re.match(r"\d\d:\d\d:\d\d", x) for x in (a, b)):
                     return isinstance(a, str) == isinstance(b, str)
                 return isinstance(a, str) and isinstance(b, str) and words[c[0]] <= 3 and any(v == b and k[0] == c[0] and k[2] == c[2] for k, v in old.cells.items())
-            plain_only = {x for x in {c[0] for c in ch} if all(edited(c) for c in ch if c[0] == x)}
+            plain_only = {x for x in {c[0] for c in ch} if all(edited(c) or note(c) for c in ch if c[0] == x)}
             at_now = {t: where_now(p, book, gone, t) for _, t in tests if read_test(t)} if easy else {}
 
             def taken(t: str) -> bool:
                 """今の場所とみなした所に、動いていない別の覚えた数字がある。"""
                 at = base_of(p, t)[0]
-                return at_now[t] != at and any(u != t and at_now[u] == at_now[t] and base_of(p, u)[0] == at_now[u] for u in at_now)
+                return at_now[t] != at and any(u != t and at_now[u] == at_now[t] and base_of(p, u)[0] == at_now[u] and not went_to(old, book, at_now[u])[1] for u in at_now)
 
             def same_value(parsed) -> str:
                 """移り先の候補。"""
@@ -4083,6 +4100,10 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
                         result = plain_result(vals.get(mine))
                         other = renamed(old, book, was_at, mine)
                         prior = as_value(parsed[2]) if countable(result) else None
+                        twins = len(named_at(book, mine[0], row_name(book, mine))) > 1 and result != prior and [
+                            c for c in book.formulas if c != mine and c[0] == mine[0] and c[2] == mine[2] and row_name(book, c) == row_name(book, mine)
+                            and isinstance(v := plain_result(vals.get(c)), (int, float)) and isinstance(prior, (int, float)) and prior and abs(v - prior) <= 1e-9 * abs(prior)]
+                        other = other or bool(twins)
                         calm = (isinstance(result, str) or not isinstance(prior, (int, float)) or not prior or 0.1001 < result / prior < 9.99) and not any(
                             x in book.formulas and book.refs(x)[1] for x in [mine, *book.upstream([mine])])      # 桁が変わった、INDIRECT などで追えないときは、必ず聞く
                         if (calm and near and not names_ and not other and new == t and not any(formula_of(ch[c][0]) or formula_of(ch[c][1]) for c in near) and {c[0] for c in near} <= plain_only
