@@ -4251,3 +4251,115 @@ def test_new_kind_added_with_its_first_entry(tmp_path, monkeypatch, capsys):
     write_book(cells(["食費", "光熱", "医療"], [*rows, ("医療", 50)]))
     assert h.main(["done", "医療を足した"]) == 0, capsys.readouterr().out
     assert remembered() == ["年間!B5 = 650"]
+
+
+def excel_chart(path="book.xlsx"):
+    """グラフを、Excel が書く形（値の控えと、別の版のための中身つき）にする。"""
+    import zipfile
+    dress_chart(path)
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    for n in [x for x in files if x.startswith("xl/charts/chart")]:
+        x = files[n].decode()
+        x = re.sub(r"(<c:numRef><c:f>[^<]*</c:f>)(?!<c:numCache)", r'\1<c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache>', x)
+        alt = ('<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="c14" xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart">'
+               '<c14:style val="102"/></mc:Choice><mc:Fallback><c:style val="2"/></mc:Fallback></mc:AlternateContent>')
+        files[n] = x.replace("<c:chart>", alt + "<c:chart>", 1).encode()
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+
+
+@needs_office
+@pytest.mark.parametrize("change", ["範囲を延ばす", "題名を変える", "系列を足す"])
+def test_going_back_with_an_excel_chart(tmp_path, monkeypatch, capsys, change):
+    from openpyxl.chart import BarChart, Reference, Series
+    monkeypatch.chdir(tmp_path)
+
+    def cells(n):
+        return {"集計!A1": "月", "集計!B1": "額", **{f"集計!A{r}": f"{r}月" for r in range(2, n + 2)}, **{f"集計!B{r}": r * 10 for r in range(2, n + 2)}, f"集計!A{n + 2}": "計", f"集計!B{n + 2}": f"=SUM(B2:B{n + 1})"}
+    write_book(cells(5))
+    wb = openpyxl.load_workbook("book.xlsx")
+    c = BarChart()
+    c.add_data(Reference(wb["集計"], min_col=2, min_row=1, max_row=6), titles_from_data=True)
+    c.set_categories(Reference(wb["集計"], min_col=1, min_row=2, max_row=6))
+    wb["集計"].add_chart(c, "J2")
+    wb.save("book.xlsx")
+    excel_chart()
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "集計!B7"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["集計"]["B2"] = 25
+    wb.save("book.xlsx")
+    assert h.main(["done", "2月を直した"]) == 0
+    n, good, x = h.Project(tmp_path).version()["n"], Path("book.xlsx").read_bytes(), chart_xml()
+    assert "numCache" in x and 'Requires="c14"' in x and "xmlns:c14" in x
+    wb = openpyxl.load_workbook("book.xlsx")
+    ws, chart = wb["集計"], wb["集計"]._charts[0]
+    if change == "範囲を延ばす":
+        ws["A7"], ws["B7"], ws["A8"], ws["B8"] = "7月", 70, "計", "=SUM(B2:B7)"
+        for s_ in chart.series:
+            s_.val.numRef.f = s_.val.numRef.f.replace("$6", "$7")
+            s_.cat.numRef.f = s_.cat.numRef.f.replace("$6", "$7")
+    elif change == "題名を変える":
+        chart.title = "新しい題"
+    else:
+        ws["C1"], ws["C2"] = "前年", 5
+        chart.series.append(Series(Reference(ws, min_col=3, min_row=2, max_row=6), title="前年"))
+    wb.save("book.xlsx")
+    if h.main(["done", change]):
+        assert h.main(["ok", *asked_cells(capsys.readouterr().out)]) == 0
+    capsys.readouterr()
+    assert h.main(["restore", str(n)]) == 0, capsys.readouterr().out
+    assert Path("book.xlsx").read_bytes() == good and remembered() == ["集計!B7 = 205"]
+    assert h.main(["done", "続き"]) in (0, 1) and Path("book.xlsx").read_bytes() == good
+
+
+@needs_office
+def test_looks_go_to_the_right_chart(tmp_path, monkeypatch, capsys):
+    from openpyxl.chart import BarChart, Reference
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    for k in range(3):
+        c = BarChart()
+        c.add_data(Reference(wb["明細"], min_col=2 + k, min_row=1, max_row=4), titles_from_data=True)
+        wb["明細"].add_chart(c, f"J{2 + k * 18}")
+    wb.save("book.xlsx")
+    dress_chart()
+    import zipfile
+    with zipfile.ZipFile("book.xlsx") as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    for k in (1, 2, 3):
+        files[f"xl/charts/chart{k}.xml"] = files[f"xl/charts/chart{k}.xml"].replace(b'sz="1800"', f'sz="{k}100"'.encode())
+    with zipfile.ZipFile("book.xlsx", "w", zipfile.ZIP_DEFLATED) as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    for c in wb["明細"]._charts[1:]:
+        c.style = 7
+    wb.save("book.xlsx")
+    assert h.main(["done", "2つの形を変えた"]) == 0, capsys.readouterr().out
+    with zipfile.ZipFile("book.xlsx") as z:
+        assert [re.search(rb'sz="(\d)100"', z.read(f"xl/charts/chart{k}.xml"))[1] for k in (1, 2, 3)] == [b"1", b"2", b"3"]
+
+
+def test_table_formula_follows_a_renamed_heading(tmp_path, monkeypatch):
+    import zipfile
+    from openpyxl.worksheet.table import Table, TableFormula
+    monkeypatch.chdir(tmp_path)
+    write_book({"表!A1": "数", "表!B1": "価", "表!C1": "額", "表!A2": 2, "表!B2": 3, "表!C2": "=A2*B2", "表!A3": 4, "表!B3": 5, "表!C3": "=A3*B3"})
+    wb = openpyxl.load_workbook("book.xlsx")
+    t = Table(displayName="一覧", ref="A1:C3")
+    t._initialise_columns()
+    for col, name in zip(t.tableColumns, ("数", "価", "額")):
+        col.name = name
+    t.tableColumns[2].calculatedColumnFormula = TableFormula(attr_text="一覧[[#This Row],[数]]*一覧[[#This Row],[価]]")
+    wb["表"].add_table(t)
+    wb.save("book.xlsx")
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["表"]["A1"] = "個数"
+    wb.save("book.xlsx")
+    with zipfile.ZipFile("book.xlsx") as z:
+        x = z.read("xl/tables/table1.xml").decode()
+    assert "[個数]]*" in x and "[数]" not in x and "[価]" in x

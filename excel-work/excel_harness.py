@@ -330,11 +330,17 @@ def write_tables(self, inner=sheet_writer.WorksheetWriter.write_tables):
             had = {head_text(x.name): x for x in t.tableColumns}
             same_width = len(names) == len(t.tableColumns)
             new = [had.get(x) or (t.tableColumns[k] if same_width and head_text(t.tableColumns[k].name) not in names else TableColumn(id=0, name=x)) for k, x in enumerate(names)]
+            to = {}
             for k, (x, col) in enumerate(zip(names, new), 1):
                 col.id = k
                 if head_text(col.name) != x:
+                    to[col.name] = x
                     col.name = x.replace("\n", "_x000a_")
             t.tableColumns = new
+            for col in new:      # 列の式の控えに残る、前の列名も直す
+                for f in (col.calculatedColumnFormula, col.totalsRowFormula):
+                    if f is not None and f.attr_text and to:
+                        f.attr_text = re.sub(r"\[(@?)([^\[\]#@]+)\]", lambda m: f"[{m[1]}{to.get(m[2], m[2])}]", f.attr_text)
         if t.autoFilter:
             t.autoFilter.ref = f"{get_column_letter(c1)}{r1}:{get_column_letter(c2)}{r2 - (t.totalsRowCount or 0)}"
     inner(self)
@@ -1128,7 +1134,9 @@ def chart_core(raw: bytes) -> tuple[str, list[str]]:
 
 def keep_looks(raw: bytes, now: bytes) -> bytes:
     """AI が直したグラフに、openpyxl が落とした見た目（文字の大きさ、タイトルなしの印、データテーブルなど）だけを戻す。"""
-    a, b = ET.fromstring(raw), ET.fromstring(now)
+    if b"AlternateContent" in now:      # Excel が書いたままの中身。書き直すと、名前空間の宣言が落ちる
+        return now
+    a, b, added = ET.fromstring(raw), ET.fromstring(now), 0
     order = {"": ("date1904", "lang", "roundedCorners", "style", "clrMapOvr", "pivotSource", "protection", "chart", "spPr", "txPr", "externalData", "printSettings", "userShapes", "extLst"),
              "chart": ("title", "autoTitleDeleted", "pivotFmts", "view3D", "floor", "sideWall", "backWall", "plotArea", "legend", "plotVisOnly", "dispBlanksAs", "extLst"),
              "chart/plotArea": ("dTable", "spPr", "extLst")}
@@ -1140,6 +1148,9 @@ def keep_looks(raw: bytes, now: bytes) -> bytes:
                 continue
             after = set(order[at][order[at].index(n) + 1:])
             q.insert(next((k for k, y in enumerate(q) if y.tag.replace(C_NS, "") in after), len(q)), copy.deepcopy(x))
+            added += 1
+    if not added:
+        return now
     return b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + ET.tostring(b)
 
 
@@ -1154,10 +1165,11 @@ def put_back_charts(old: Path, new: Path) -> int:
             return 0
         back = renamed_sheets(Book(old), Book(new)) if any(x not in was for x in now) else {}
         for sheet, parts_ in now.items():
-            left = []
+            left, first = [], {}      # first: 元の並び順 → グラフ
             for n in was.get(back.get(sheet, sheet), []):
                 try:
                     left.append((a.read(n), *chart_core(a.read(n))))
+                    first[len(left) - 1] = left[-1]
                 except Exception:      # openpyxl が読めない形のグラフ
                     pass
             same_count = len(left) == len(parts_)
@@ -1179,8 +1191,8 @@ def put_back_charts(old: Path, new: Path) -> int:
                             to = iter(refs)
                             data = CHART_F.sub(lambda m: m[1] + html.escape(next(to), quote=False).encode("utf-8") + m[3], data)
                             data = re.sub(rb"<c:(numCache|strCache|multiLvlStrCache)>.*?</c:\1>", b"", data, flags=re.S)      # 前の範囲の値の控え
-                elif same_count and left:
-                    data = keep_looks(left[min(k, len(left) - 1)][0], raw)
+                elif same_count and first[k] in left:
+                    data = keep_looks(first[k][0], raw)
                 else:
                     continue
                 if data != raw:
@@ -3228,14 +3240,16 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
     """直したあとの仕上げを1回で済ませる: グラフの修復・点検・記録・保存・報告。"""
     if p.book_path.exists():
         by_openpyxl(p.book_path)      # 壊れたファイルなら、ここで止まる
-    if p.source is None and p.book_path.exists() and none_added(p.look_base(), p.book_path) and not chart_texts(p.look_base())["None"]:
+    kept_ = {v["files"].get(p.state["book"]) for v in p.state["versions"]}
+    touched = p.source is None and p.book_path.exists() and digest(p.book_path.read_bytes()) not in kept_      # 版の中身そのまま（戻したものなど）なら、落ちた部品は無いので触らない
+    if touched and none_added(p.look_base(), p.book_path) and not chart_texts(p.look_base())["None"]:
         fix_none(p.book_path)
-    if p.source is None and p.book_path.exists():
+    if touched:
         put_back_charts(p.look_base(), p.book_path)
-    if p.source is None and p.book_path.exists() and (back_ := put_back_shapes(p.look_base(), p.book_path, removed_ok or "")):
+    if touched and (back_ := put_back_shapes(p.look_base(), p.book_path, removed_ok or "")):
         print(f"保存で落ちた図形 {len(back_)} 個を、前のブックから戻した（{'、'.join(f'「{x}」' for x in back_[:5])}。位置は前のまま。行や列を足したなら、本人が Excel で見て動かす）。"
               f"消すよう頼まれたものなら done に --removed-ok \"図形「{back_[0]}」は要らない\" を付ける")
-    if p.source is None and p.book_path.exists() and not re.search("スパークライン|グラフ", removed_ok or "") and put_back_extras(p.look_base(), p.book_path):
+    if touched and not re.search("スパークライン|グラフ", removed_ok or "") and put_back_extras(p.look_base(), p.book_path):
         print("保存で落ちたスパークラインを、前のブックから戻した（場所は前のまま。行や列を動かしたなら、本人が Excel で見る）")
     book = p.build()
     back = next((v for v in p.state["versions"] if v["n"] == p.state.get("restored") and v["kind"] != WIP), None)
@@ -5119,7 +5133,7 @@ def main(argv: list[str] | None = None) -> int:
         code = command(a)
         if state.exists():
             write_pack(Path.cwd())
-            if a.cmd == "done" and code and not json.loads((Path.cwd() / f"{HISTORY}_state.json").read_text(encoding="utf-8"))["versions"][-1]["message"].endswith("計算し直すのを待っている）") and not json.loads((Path.cwd() / f"{HISTORY}_state.json").read_text(encoding="utf-8")).get("waiting"):
+            if a.cmd in ("done", "restore") and code and not json.loads((Path.cwd() / f"{HISTORY}_state.json").read_text(encoding="utf-8"))["versions"][-1]["message"].endswith("計算し直すのを待っている）") and not json.loads((Path.cwd() / f"{HISTORY}_state.json").read_text(encoding="utf-8")).get("waiting"):
                 print("\n■ まだ、残る場所へ保存しない（直しきれずに終わるときは、前の合格版のまま残しておく）")
             elif not getattr(a, "unfinished", False) and (a.cmd in ("init", "save", "done", "ok", "code", "restore") or not started):
                 print("\n" + to_keep(Path.cwd()))
