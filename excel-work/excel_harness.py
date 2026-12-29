@@ -116,7 +116,7 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
    出力の最後に「―― 終わり」の行が無ければ、途中で切れている。`--max 2000` のように小さくして読み直す。読んでいない所を推測で直さない。
 2. {how}
 3. `python {me} impact` で、狙ったセルだけが変わったか、どこへ響くかを見る。狙っていない変更は戻す。
-4. 動きが変わったら {spec} の該当項目を今の動きに直す。新しい計算には項目を足し、「確認」に答えの分かっている値を書く。
+4. 動きが変わったら {spec} の該当項目を今の動きに直す。書き方は {spec} の先頭の表に従う。「範囲」「入力」「エラー可」にはセルの範囲だけ（例: 設定!B2:B8）、説明は「内容」に書く。新しい計算には項目を足し、「確認」に答えの分かっている値を書く。
 5. `python {me} check` を動かし、「結果が変わった数字」の前後が狙いどおりかを見る。ほかのセルの今の結果は `brief --cell` で見る。見直した項目ごとに
    `python {me} confirm ID "何をどう確かめたか（どの数字が、なぜそうなるか）"`。中身を見ずに confirm しない。
    確かめた内容が同じなら `confirm R4 R6 "…"` とまとめてよい。
@@ -154,6 +154,21 @@ KEEP = "openpyxl の普通の読み書きで消える。直すコードの先頭
 KEEP_UNDER = KEEP + "。結合し直すときは、merge_cells でなく ws.merged_cells.add('A1:B1') を使う"
 KEEP_SPILL = KEEP + "。式を変えるときは ws['A1'].value.text を書き換える"
 HOW_XLSX = "Excel を直す。openpyxl で開いて保存すると、図形・ピボット・一部の入力規則などが落ちることがある（check が見つける）。グラフがあれば、保存した後に必ず python " + Path(__file__).name + " fix を動かす。\n   結合したセルの下に隠れた値は、" + KEEP_UNDER + "。\n   " + "スピルの式の印は、" + KEEP_SPILL + "。\n   " + '空の文字（""）が入ったセルとふりがなも、' + KEEP + "。"
+SPEC_HELP = """<!-- 書き方（この枠は消さない）
+| 行 | 書くもの | よい例 | だめな例 |
+|---|---|---|---|
+| 範囲 | セルの範囲だけ | 集計!A1:F40、明細!* | 集計シート全体 |
+| 内容 | 説明の文。ここだけ文章でよい | 地域ごとの合計を出す | |
+| 入力 | セルの範囲だけ。人が日々打ち替える数のセル | 設定!B2:B8、明細!C2:C50 | 単位と個数を毎日入れる |
+| 確認 | シート!セル = 値（本人が合っていると言った値） | 集計!B5 = 120 ± 0.01 | 合計が正しいこと |
+| エラー可 | セルの範囲だけ。#N/A などが出てよい所 | 集計!E3:E14 | 材料が無い所 |
+「入力の候補」は、道具が調べた「式が使う、直接打ち込まれた数」の範囲。その中で、
+  人が日々打ち替えるセル → 行の頭を「- 入力:」に変え、打ち替えない所を範囲から外す。範囲の書き方は変えない。
+  率や基準など、めったに変えないセル → 「入力」にしない（変わったときに見直しを求めたいので）。
+  どちらか分からない → 「入力の候補」のまま残し、本人に聞く。決めたら候補の行は消す。
+説明は全部「内容」に書く。確かめようが無い項目は「- 確認: なし（理由）」。1つのシートを複数の項目に分けてもよい。
+-->
+"""
 HOW_PY = "正本の .py だけを直す（同じ中身の .py.txt は道具がそろえる。.py が保存されない環境では .py.txt のほうを直してもよい。両方は直さない）。{book} は .py から作り直されるので直接直さない。"
 
 
@@ -770,6 +785,11 @@ class Book:
                                     queue.append((b[0], r, c))
         return sorted(seen)
 
+    @functools.cached_property
+    def used(self) -> set[Cell]:
+        """どれかの式が見ているセル。"""
+        return set(self.upstream(list(self.formulas)))
+
     def pick(self, boxes: list[Box]) -> list[Cell]:
         out = []
         for s in dict.fromkeys(b[0] for b in boxes):
@@ -873,11 +893,27 @@ class Item:
         self.macro_print = ""
         self.macro_names: set[str] = set()      # VBA の Range("名前") が指す名前
         self.tests: list[str] = []
-        self.bad: list[str] = []
+        self.bad: list[str] = []      # 「範囲」の読めない所
+        self.words: list[tuple[str, str]] = []      # 「入力」「エラー可」に書かれた、範囲ではない文
 
 
 def split_ranges(text: str) -> list[str]:
     return [x.strip().strip("`") for x in re.findall(r"(?:'(?:[^']|'')*'|[^,、'])+", text) if x.strip()]
+
+
+def plain_range(text: str) -> str:
+    """「設定シートの B2:B8」「F列」を、範囲の書き方にする。"""
+    text = re.sub(r"(?<![A-Za-z0-9$])([A-Za-z]{1,3})\s*列", r"\1:\1", text.strip())
+    m = re.fullmatch(r"(.+?)\s*シートの?\s*(\$?[A-Za-z]{1,3}(?:\$?\d+)?(?::\$?[A-Za-z]{1,3}(?:\$?\d+)?)?)", text)
+    if m and "!" not in text:
+        name = m[1].strip("「」『』\"' ")
+        return f"'{name}'!{m[2]}"
+    return text
+
+
+def drop_notes(text: str) -> str:
+    """引用符の外にある（…）の注を除く。"""
+    return re.sub(r"('(?:[^']|'')*')|[（(][^（）()]*[）)]", lambda m: m[1] or "", text)
 
 
 RANGE_CALL = re.compile(r'\bRange\(\s*"([^"]+)"\s*\)', re.I)
@@ -898,8 +934,12 @@ def read_spec(root: Path) -> tuple[str, list[Item]]:
     path = root / SPEC
     if not path.exists():
         raise Stop(f"{SPEC} が無い。先に init する")
+    return parse_spec(path.read_text(encoding="utf-8-sig"), root)
+
+
+def parse_spec(text: str, root: Path) -> tuple[str, list[Item]]:
     rules, items, where = [], [], None
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
+    for line in text.splitlines():
         head = re.match(r"^##\s+(.*)$", line)
         if head:
             m = re.match(r"(R\d+)\s*(.*)", head[1].strip())
@@ -920,12 +960,17 @@ def read_spec(root: Path) -> tuple[str, list[Item]]:
                 where.macro_print = digest(codes)
                 where.macro_names = {x.lower() for _, code in codes for x in RANGE_CALL.findall(code)}
             elif m and m[1] != "確認":
-                for ref in split_ranges(m[2]):
-                    box = parse_ref(ref, None)
+                sheets = {b[0] for b in where.boxes}
+                home = sheets.pop() if len(sheets) == 1 else None      # シート名を省いたときは、同じ行の前の範囲か、項目のシート
+                for ref in split_ranges(drop_notes(m[2])):
+                    box = parse_ref(plain_range(ref), home)
                     if box and box[0]:
                         {"範囲": where.boxes, "入力": where.inputs, "エラー可": where.errors_ok}[m[1]].append(box)
-                    else:
+                        home = box[0]
+                    elif m[1] == "範囲":
                         where.bad.append(ref)
+                    else:      # 読めなければ、特別扱いしないだけ（見直しを求める側に倒れる）なので、止めない
+                        where.words.append((m[1], ref))
     return "\n".join(rules).strip(), items
 
 
@@ -953,7 +998,11 @@ TEST = re.compile(r"((?:'(?:[^']|'')*'|[^'<>=])+?)\s*(<=|>=|<>|=|<|>)\s*(.+?)(?:
 
 def read_test(text: str) -> tuple[Box, str, str, str | None] | None:
     """「集計!B5 = 120 ± 0.01」を (左のセル, 記号, 右, 幅) にする。読めなければ None。"""
-    m = TEST.fullmatch(text if re.search("[<>=]", text) else text.replace("＝", "=", 1))
+    text = text if re.search("[<>=]", text) else text.replace("＝", "=", 1)
+    note = re.fullmatch(r"(.+?)\s*[（(][^（）()]*[）)]", text)      # 「= 120 ± 0.01（全体の合計）」の注。右が数・日付・セルと読めるときだけ除く
+    if note and (m := TEST.fullmatch(note[1])) and m[2] == "=" and (as_value(m[3].strip()) is not None or parse_ref(m[3], None)):
+        text = note[1]
+    m = TEST.fullmatch(text)
     left = parse_ref(m[1], None) if m else None
     return (left, m[2], m[3].strip(), m[4]) if left and left[0] and left[1:3] == left[3:5] else None
 
@@ -1445,6 +1494,40 @@ def show_changes(ch: dict[Cell, tuple], limit: int) -> list[str]:
 
 
 # ---- 影響と点検 ---------------------------------------------------------------
+def input_line(book: Book, item: Item) -> str:
+    """式が使っている、直接入れた数の範囲。spec.md にそのまま書ける形。多すぎるか無ければ空。"""
+    cells = [c for c in book.pick(item.boxes) if c not in book.formulas and isinstance(book.cells[c], (int, float)) and not isinstance(book.cells[c], bool) and c in book.used]
+    got = [b for b, _ in groups(cells)]
+    return "- 入力: " + "、".join(f"{q_sheet(b[0])}!{spot(b)}" for b in got) if 0 < len(got) <= 12 else ""
+
+
+def text_only(p: Project, book: Book, items: list[Item], ch: dict[Cell, tuple]) -> list[Item]:
+    """確かめたあとで設計書の文だけが変わり、Excel の中身は前の版のままの項目。"""
+    old, n = p.base_book, next(v["n"] for v in reversed(p.state["versions"]) if v["kind"] != WIP)
+    try:
+        before = {i.id: i for i in parse_spec(p.stored(n, SPEC).read_text(encoding="utf-8-sig"), p.root)[1]}
+    except OSError:
+        return []
+    names = {k for k in old.names.keys() | book.names.keys() if old.names.get(k) != book.names.get(k)}
+    rules = {k for k in old.rules.keys() | book.rules.keys() if old.rules.get(k) != book.rules.get(k)}
+
+    def same_macro(name):
+        a, b = p.stored(n, name), p.root / name
+        return a.exists() and b.exists() and a.read_bytes() == b.read_bytes()
+    out = []
+    for i in review_items(p, items, book):
+        was = before.get(i.id)
+        if was is None or i.bad:      # 新しい項目は、一度は見る
+            continue
+        boxes = i.boxes + was.boxes      # 範囲を狭めて、変わったセルを外しただけのときも気づくように
+        if any(inside(c, b) for c in ch for b in boxes) or not all(map(same_macro, {*i.macros, *was.macros})):
+            continue
+        if any(names & o[1].keys() or rules & o[2].keys() for o in (item_owns(was, old), item_owns(i, book), item_owns(was, book))):
+            continue
+        out.append(i)
+    return out
+
+
 def review_items(p: Project, items: list[Item], book: Book) -> list[Item]:
     ok = p.state["confirmed"]
     return [i for i in items if item_print(i, book) not in [x["print"] for x in ok.get(i.id, [])]]
@@ -1742,7 +1825,11 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         if n > 1:
             ng.append(f"{i} が {SPEC} に {n} 回ある")
     for i in items:
-        ng += [f"{i.id}: 範囲を読み取れない「{b}」（例: 集計!B2:B10、'シート 1'!*）" for b in i.bad]
+        ng += [f"{i.id}: 「- 範囲:」にはセルの範囲だけを書く。読めない「{short(b, 40)}」（例: 集計!B2:B10、'シート 1'!*。説明は「- 内容:」へ）" for b in i.bad]
+        if i.words:
+            line = input_line(book, i) if any(k == "入力" for k, _ in i.words) else ""
+            warn.append(f"{i.id} {i.title}: " + "、".join(f"「- {k}:」の「{short(w, 30)}」" for k, w in i.words[:3]) + " はセルの範囲ではないので、使っていない。説明は「- 内容:」へ移す"
+                        + (f"。手入力の数らしい所: 「{line}」" if line else ""))
         if not i.boxes and not i.bad:
             ng.append(f"{i.id}: 「- 範囲:」が無い")
         for b in i.boxes + i.inputs + i.errors_ok:
@@ -1753,8 +1840,19 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     free = [c for c in book.formulas if not any(inside(c, b) for i in items for b in i.boxes)]
     for s, n in collections.Counter(c[0] for c in free).items():
         ng.append(f"設計書に無い式: {s} に {n} 個（{some([c for c in free if c[0] == s], 3)}）。項目を足すか範囲を広げる")
+    wait = [i for i in items if not i.inputs and re.search(r"^\s*[-*]\s*入力の候補\s*[:：]", i.text, re.M)]
+    if wait:
+        warn.append(f"「入力の候補」が決まっていない項目 {len(wait)} 個: {'、'.join(i.id for i in wait)}。日々打ち替えるセルかを本人に聞き、「- 入力:」に変えるか、行を消す")
+    ch = changes(p.base_book, book)
+    only = text_only(p, book, items, ch)
     for i in review_items(p, items, book):
-        ng.append(f"{i.id} {i.title}: 前に確かめたあと、中身か設計書が変わった。見直して confirm する")
+        if i not in only:
+            mine = [c for c in ch if any(inside(c, b) for b in i.boxes)]
+            ng.append(f"{i.id} {i.title}: 前に確かめたあと、中身が変わった" + (f"（{some(mine)}）" if mine else "（名前・入力規則・マクロか、受け持つ範囲）")
+                      + f"。見てから confirm {i.id} \"何をどう確かめたか\"")
+    if only:
+        warn.append(f"設計書の文だけが変わった項目 {len(only)} 個（Excel の中身は前の版のまま）: {'、'.join(i.id for i in only)}。説明が合っていれば、まとめて "
+                    f"confirm {' '.join(i.id for i in only)} \"説明が中身と合うのを見た\"")
     for i in items:
         now = item_print(i, book)
         seen = [x.get("source") for x in p.state["confirmed"].get(i.id, []) if x["print"] == now]
@@ -2162,6 +2260,8 @@ def item_head(book: Book, items: list[Item], item: Item, to: dict[str, set[str]]
     dep = book.dependents(set(book.pick(item.boxes)))
     near = [i for i in items if i is not item and any(inside(c, b) for c in dep for b in i.boxes)]
     text = re.sub(r"<!--.*?-->", "", item.text, flags=re.S).strip()
+    if not item.inputs and "入力の候補" not in text and (line := input_line(book, item)):
+        text += f"\n（式が使う、直接入れた数の範囲。日々入れ替える所なら、この形のまま spec.md に書く → {line}）"
     return [*text.splitlines(), "もとにしている項目: " + ("、".join(f"{x.id} {x.title}" for x in items if x.id in to[item.id]) or "なし"),
             "ここを変えると結果が変わりうる項目: " + ("、".join(f"{i.id} {i.title}" for i in near) or "なし")]
 
@@ -2312,7 +2412,9 @@ def brief(p: Project, book: Book, rules: str, items: list[Item], ask: str, ids: 
     each = {i.id: item_pages(p, book, i, limit, item_head(book, items, i, to)) for i in chosen or items}
     if page == 1 and all(len(x) == 1 for x in each.values()):      # 小さいブックは全部を1つにまとめる
         whole = head + "".join("\n".join(["", f"# {i.id} {i.title}", *each[i.id][0], ""]) for i in chosen or items)
-        if len(whole) <= limit:
+        if len(whole) > limit - 60:      # 決まりの全文を外せば収まるなら、1枚で出す
+            whole = whole.replace(guide, f"{p.state['guide']} に書いてある。先に読む", 1) if guide else whole
+        if len(whole) <= limit - 60:
             return whole + end(1, 1)
     if chosen:
         return "まとめると長いので、1つずつ読む:\n" + "\n".join(f"- brief --id {i.id}（{len(each[i.id])} ページ）{i.title}" for i in chosen) + end(1, 1)
@@ -2385,12 +2487,15 @@ def init(root: Path, name: str, py: str | None) -> int:
         p.sync_py()
         book = p.build()
         if not (root / SPEC).exists():
-            rows = [f"# {name} の設計書\n", "## 決まり", "- （本人に直されたこと・守る約束を1行ずつ）\n"]
+            rows = [f"# {name} の設計書\n", SPEC_HELP, "## 決まり", "- （本人に直されたこと・守る約束を1行ずつ）\n"]
             for n, s in enumerate((s for s in book.sheets if book.pick([(s, 1, 1, MAX_ROW, MAX_COL)])), 1):      # 空のシートとグラフだけのシートは、受け持つセルが無い
                 ref = "'" + s.replace("'", "''") + "'!*" if re.search(r"[\s,、'!()<>=-]", s) else f"{s}!*"
-                rows += [f"## R{n} {s}", f"- 範囲: {ref}", "- 内容: （このシートが何を計算し、誰がどう使うか）\n"]
-            rows += ["<!-- 書き方: 範囲＝この項目が受け持つセル（シート!* でシート全体）。入力＝値が日々変わってよいセル（変わっても見直しを求めない）。エラー可＝#N/A などが出てよいセル。マクロ＝vba_名前.txt。",
-                     "     確認＝答えの分かっている値（例「- 確認: 集計!B5 = 120 ± 0.01」）。1つのシートを複数の項目に分けてよい。 -->\n"]
+                rows += [f"## R{n} {s}", f"- 範囲: {ref}", "- 内容: （このシートが何を計算し、誰がどう使うか）"]
+                draft = Item(f"R{n}", s)
+                draft.boxes = [(s, 1, 1, MAX_ROW, MAX_COL)]
+                if line := input_line(book, draft):
+                    rows.append(line.replace("- 入力:", "- 入力の候補:"))
+                rows.append("")
             (root / SPEC).write_text("\n".join(rows), encoding="utf-8")
         how = HOW_PY.format(book=name) if py else HOW_XLSX.format(stem=MODULE)
         (root / guide).write_text(AGENTS.format(me=Path(__file__).name, spec=SPEC, how=how, book=name, intake=(IN_PY if py else IN_XLSX).format(book=name)), encoding="utf-8")
@@ -2527,8 +2632,11 @@ def command(a: argparse.Namespace) -> int:
         touched = [f"{k[0]}!{k[1]}" for k in book.rules if any(inside(c, b) for b in book.rule_refs(k)[0] for c in [*ch, *dep])]
         if touched:
             print(f"候補や条件が変わりうる入力規則: {'、'.join(touched[:10])}")
-        print("\n見直す設計項目（中身か設計書が変わった → 見直して confirm）")
-        print("\n".join(f"  {i.id} {i.title}" for i in must) or "  なし")
+        print("\n見直す設計項目（中身が変わった → 見直して confirm）")
+        only = text_only(p, book, items, ch)
+        print("\n".join(f"  {i.id} {i.title}" for i in must if i not in only) or "  なし")
+        if only:
+            print(f"設計書の文だけが変わった項目（中身は前の版のまま。説明が合うかだけを見る）: {'、'.join(i.id for i in only)}")
         print("結果が変わりうる設計項目（式は同じ。数字が妥当かを見る）")
         print("\n".join(f"  {i.id} {i.title}" for i in maybe) or "  なし")
         if below := below_changed_text(p, items, book):

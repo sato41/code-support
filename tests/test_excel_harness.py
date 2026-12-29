@@ -200,7 +200,7 @@ def test_brief_has_rules_and_formulas_of_a_small_book_in_one_piece(proj, capsys)
     capsys.readouterr()
     h.main(["brief", "倍率を変える"])
     out = capsys.readouterr().out
-    assert "倍率を変える" in out and "小計は整数" in out and "=SUM(B2:B6)" in out and "AI への決まり" in out
+    assert "倍率を変える" in out and "小計は整数" in out and "=SUM(B2:B6)" in out and ("AI への決まり" in out or "AGENTS.md に書いてある。先に読む" in out) and len(out) <= h.PAGE
     assert out.rstrip().splitlines()[-1].startswith("―― 終わり（1/1 ページ）")
     h.main(["brief", "--id", "R2"])
     out = capsys.readouterr().out
@@ -1095,14 +1095,14 @@ def test_ways_to_write_the_answer(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     write_book({"計!A1": 1})
     book, v = h.Book(Path("book.xlsx")), {("計", 1, 1): 1200, ("計", 2, 1): datetime.datetime(2026, 1, 5)}
-    for good in ("計!A1 ＝ 1200", "計!A1 = 1,200", "計!A1 = 1190 +/- 10", "計!A2 = 2026/1/5", "計!A2 = 2026-01-05"):
+    for good in ("計!A1 ＝ 1200", "計!A1 = 1200（手計算）", "計!A1 = 1190 ± 10（だいたい）", "計!A1 = 1,200", "計!A1 = 1190 +/- 10", "計!A2 = 2026/1/5", "計!A2 = 2026-01-05"):
         assert h.run_test(good, v, book) is None, good
     v |= {("計", 10, 1): 46027, ("計", 3, 1): "あ", ("計", 4, 1): True, ("計", 5, 1): "#N/A", ("計", 6, 1): datetime.datetime(2026, 1, 5, 10, 30)}
     for good in ("計!A1 <> 0", "計!A1 <> #N/A", '計!A1 <> "あ"', "計!A1 <> 計!A2", "計!A2 <> 2026/1/6", "計!A2 >= 2026/1/5", '計!A3 <> "い"', "計!A3 = あ",
                  "計!A4 <> false", "計!A4 = TRUE", '計!A1 = "1200"', '計!A2 = "2026-01-05"', "計!A5 = #N/A", "計!A6 = 2026/1/5 10:30", "計!A8 = 計!A9", "計!A10 = 2026/1/5", "計!A2 = 46027", "計!A1 = 1199.99 ± 1e-1"):
         assert h.run_test(good, {**v, ("計", 8, 1): None, ("計", 9, 1): None}, FakeBook(book, {("計", 8, 1), ("計", 9, 1)})) is None, good
     # 右を読めないまま「違う」とみなすと、必ず合格になる
-    for bad in ("計!A1 = 1200（手計算）", "計!A1 <> 0（空でない）", "計!A2 <> 2026/1/6（祝日）", "計!A2 <> 2026-13-45", "計!A2 <> B1", "計!A2 <> 無い!B1", "計!A2 <> 計!B1:B3",
+    for bad in ("計!A1 <> 0（空でない）", "計!A2 <> 2026/1/6（祝日）", "計!A2 <> 2026-13-45", "計!A2 <> B1", "計!A2 <> 無い!B1", "計!A2 <> 計!B1:B3",
                 "計!A7 <> 0（空でない）", "計!A7 <> 0", '計!A7 <> ""', "計!A3 <> い", "計!A3 <> 0", "計!A5 <> 0", "計!A5 <> #N/A", "計!A6 <> 2026-01-05 10:30", "計!A2 = 2026/1/6",
                 "計!A2 = 2026/1/50", "計!A4 <> TRUE", "計!A8 <> 計!A9", "計!A7 = 0", '計!A7 <> ""（空でない）', '計!A3 <> "あ"（祝日）', '計!A1 <> "1200"', '計!A2 <> "2026/1/5"',
                 '計!A1 = "1200"（手計算）', "計!A2 <> 46027", "計!A10 <> 2026/1/5", "計!A1 = 120 ± 0..1", "計!A1 <> 5 ± -1", "計!A1 = inf", "計!A1 = 1e999", "計!A1 <> nan", "計!A1 = "):
@@ -1950,3 +1950,63 @@ def test_tool_runs_as_text_and_keeps_both_names(tmp_path):
     assert "python excel_harness.py.txt brief" in guide and "import excel_harness.py" not in guide
     assert run("-c", "import excel_harness").returncode == 0
     assert run("xlsx2py.py.txt", "book.xlsx", "make.py").returncode == 1      # 既にあるものは上書きしない
+
+
+def test_words_and_loose_ranges_in_the_input_line(proj, capsys):
+    """「入力」に文章が書かれても止めず、使わなかったことと、書ける形を知らせる。読める書き方は読む。"""
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb.save("book.xlsx")
+    spec("- 範囲: 入力!*", "- 範囲: 入力!*\n- 入力: 基準値と数量を毎日、手で入れる")
+    capsys.readouterr()
+    h.main(["check"])
+    out = capsys.readouterr().out
+    assert "NG" not in out.replace("結果: ", "") and "セルの範囲ではないので、使っていない" in out and "「- 入力: 入力!B2:C6」" in out
+    items = h.parse_spec("## R1 a\n- 範囲: 入力!*\n- 入力: 入力シートの B2:B6（毎日）、C2:C6、F列、'シート（1）'!A1\n", Path("."))[1]
+    assert items[0].inputs == [("入力", 2, 2, 6, 2), ("入力", 2, 3, 6, 3), ("入力", 1, 6, h.MAX_ROW, 6), ("シート（1）", 1, 1, 1, 1)] and not items[0].words
+    assert h.parse_spec("## R1 a\n- 範囲: 集計シート全体\n", Path("."))[1][0].bad == ["集計シート全体"]
+
+
+@needs_office
+def test_writing_the_spec_is_not_a_change_of_the_book(proj, capsys):
+    assert h.main(["save", "出発点"]) == 0
+    spec("（このシートが何を計算し、誰がどう使うか）", "入力の表")
+    spec("（このシートが何を計算し、誰がどう使うか）", "合計を出す")
+    capsys.readouterr()
+    assert h.main(["check"]) == 0
+    out = capsys.readouterr().out
+    assert "設計書の文だけが変わった項目 2 個" in out and "confirm R1 R2" in out
+    edit(集計_B8="=SUM(B2:B5)")
+    capsys.readouterr()
+    assert h.main(["check"]) == 1
+    out = capsys.readouterr().out
+    assert "NG  R2 集計: 前に確かめたあと、中身が変わった（集計!B8）" in out and "confirm R2" in out and "だけが変わった項目 1 個" in out
+
+
+@needs_office
+def test_narrowing_the_range_or_adding_input_does_not_hide_a_change(proj, capsys):
+    edit(入力_E1=5)
+    h.main(["confirm", "R1", "定数を足した"])
+    assert h.main(["save", "出発点"]) == 0
+    text = Path("spec.md").read_text(encoding="utf-8")
+    for new in ("- 範囲: 入力!A1:C6", "- 範囲: 入力!*\n- 入力: 入力!E1"):
+        edit(入力_E1=6)
+        spec("- 範囲: 入力!*", new)
+        capsys.readouterr()
+        assert h.main(["check"]) == 1
+        assert "NG  R1 入力: 前に確かめたあと、中身が変わった" in capsys.readouterr().out
+        Path("spec.md").write_text(text, encoding="utf-8")
+
+
+def test_start_writes_input_candidates_as_ranges(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    make()
+    h.main(["init", "book.xlsx"])
+    text = Path("spec.md").read_text(encoding="utf-8")
+    assert "- 入力の候補: 入力!B2:C6" in text and "だめな例" in text
+    items = h.read_spec(tmp_path)[1]
+    assert [i.id for i in items] == ["R1", "R2", "R3"] and not items[0].inputs      # 候補は、人が決めるまで効かない
+    capsys.readouterr()
+    h.main(["check"])
+    assert "「入力の候補」が決まっていない項目 1 個: R1" in capsys.readouterr().out
+    spec("- 入力の候補:", "- 入力:")
+    assert h.read_spec(tmp_path)[1][0].inputs == [("入力", 2, 2, 6, 3)]
