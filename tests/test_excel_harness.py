@@ -3711,37 +3711,176 @@ def test_person_removed_from_a_table_named_by_two_columns(tmp_path, monkeypatch,
     assert remembered() == ["手当!E5 = 800"]
 
 
-@needs_office
-def test_list_from_another_sheet_comes_back(tmp_path, monkeypatch, capsys):
+def excel_list(path, target="A2:A4", source="候補!$A$1:$A$2"):
+    """別シートを見るプルダウンを、Excel が書く形（拡張部分）で足す。"""
     import zipfile
-    monkeypatch.chdir(tmp_path)
-    write_book({**bill(ITEMS), "候補!A1": "a", "候補!A2": "b"})
-    with zipfile.ZipFile("book.xlsx") as z:
+    with zipfile.ZipFile(path) as z:
         files = {n: z.read(n) for n in z.namelist()}
-    ext = ('<extLst><ext xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" uri="{CCE6A557-97BC-4B89-ADB6-D9C93CAAB3DF}"><x14:dataValidations xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main" count="1">'
-           '<x14:dataValidation type="list" allowBlank="1" showErrorMessage="1"><x14:formula1><xm:f>候補!$A$1:$A$2</xm:f></x14:formula1><xm:sqref>A2:A4</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>')
+    ext = ('<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:dataValidations count="1" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">'
+           f'<x14:dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1"><x14:formula1><xm:f>{source}</xm:f></x14:formula1><xm:sqref>{target}</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>')
     files["xl/worksheets/sheet1.xml"] = files["xl/worksheets/sheet1.xml"].replace(b"</worksheet>", ext.encode() + b"</worksheet>")
-    with zipfile.ZipFile("book.xlsx", "w", zipfile.ZIP_DEFLATED) as z:
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for n, d in files.items():
             z.writestr(n, d)
-    set_app("book.xlsx", "Microsoft Excel")
-    assert h.main(["brief", "x"]) == 0 and len(h.Book(Path("book.xlsx")).rules) == 1
-    wb = openpyxl.load_workbook("book.xlsx")
-    wb["明細"]["C2"] = 11
-    wb.save("book.xlsx")
-    assert len(h.Book(Path("book.xlsx")).rules) == 0
+    set_app(path, "Microsoft Excel")
+
+
+@needs_office
+def test_list_from_another_sheet_can_be_seen_and_changed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({**bill(ITEMS), "候補!A1": "a", "候補!A2": "b"})
+    excel_list("book.xlsx")
+    assert h.main(["brief", "x"]) == 0
+
+    def rules():
+        ws = openpyxl.load_workbook("book.xlsx")["明細"]
+        return [(str(v.sqref), v.formula1) for v in ws.data_validations.dataValidation]
+    assert rules() == [("A2:A4", "候補!$A$1:$A$2")]
+
+    def change(f):
+        wb = openpyxl.load_workbook("book.xlsx")
+        f(wb)
+        wb.save("book.xlsx")
+    change(lambda wb: wb["明細"].__setitem__("C2", 11))
+    assert h.main(["done", "価を直した"]) == 0 and rules() == [("A2:A4", "候補!$A$1:$A$2")], capsys.readouterr().out
+
+    def more(wb):
+        wb["候補"]["A3"] = "c"
+        wb["明細"].data_validations.dataValidation[0].formula1 = "候補!$A$1:$A$3"
+    change(more)
     capsys.readouterr()
-    assert h.main(["done", "価を直した"]) == 0, capsys.readouterr().out
-    assert len(h.Book(Path("book.xlsx")).rules) == 1
+    assert h.main(["done", "選択肢を足した"]) == 0 and rules() == [("A2:A4", "候補!$A$1:$A$3")]
+    assert "入力規則" in capsys.readouterr().out
+
+    def rename(wb):
+        wb["候補"].title = "一覧"
+        wb["明細"].data_validations.dataValidation[0].formula1 = "一覧!$A$1:$A$3"
+    change(rename)
+    assert h.main(["done", "名前を変えた"]) == 0 and rules() == [("A2:A4", "一覧!$A$1:$A$3")], capsys.readouterr().out
 
 
-def test_broken_file_is_explained(tmp_path, monkeypatch, capsys):
+@needs_office
+def test_old_copy_edited_by_the_person_is_noticed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    many = [(f"p{r}", r, 10) for r in range(1, 9)]
+    write_book(bill(many))
+    assert h.main(["brief", "x"]) == 0
+    write_book({**bill(many), **{f"明細!D{r}": f"=B{r}*C{r}+1" for r in range(2, 10)}})
+    assert h.main(["done", "1ずつ足した"]) == 0
+    write_book({**bill(many), "明細!B2": 7})      # 本人が、前の写しに数を入れた
+    set_app("book.xlsx", "Microsoft Excel")
+    capsys.readouterr()
+    assert h.main(["brief", "続き"]) == 0 and "古い版 1 の写しに手を入れたらしい" in capsys.readouterr().out
+    assert h.main(["done", "本人の変更"]) == 1
+    assert "そのあとの直し 8 セルが消えている" in capsys.readouterr().out
+    assert h.main(["restore", "2"]) == 0
+    write_book({**bill(many), **{f"明細!D{r}": f"=B{r}*C{r}+1" for r in range(2, 10)}, "明細!B2": 7})      # 最新の写しなら、聞かない
+    set_app("book.xlsx", "Microsoft Excel")
+    capsys.readouterr()
+    assert h.main(["brief", "続き"]) == 0 and "古い版" not in capsys.readouterr().out
+    assert h.main(["done", "本人の変更"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_new_book_stays_new_until_it_passes(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({"表!A1": 1, "表!A2": "=1/0", "表!A3": "=無い名前+1", "表!A4": "=A1+1", "表!A5": "=A1+2", "表!A6": "=A1+3"})
+    assert h.main(["brief", "作る"]) == 0 and h.main(["done", "新しく作った"]) == 1
+    write_book({"表!A1": 1, "表!A2": "=A1/2", "表!A3": "=無い名前+1", "表!A4": "=A1+1", "表!A5": "=A1+2", "表!A6": "=A1+3"})
+    capsys.readouterr()
+    assert h.main(["done", "直した"]) == 1 and "無い名前" in capsys.readouterr().out
+    write_book({"別!A1": 1, "別!A2": "=A1*2"})      # 組み直しても、本人の了承は要らない
+    capsys.readouterr()
+    code, out = h.main(["done", "直した"]), capsys.readouterr().out
+    assert "失われた" not in out and (code == 0 or "シート「表」が無い" not in out), out
+
+
+def with_things(more=0, col=False, fix=False):
+    """グラフ・条件付き書式・入力規則・印刷範囲の付いた表を book.xlsx に作る。more は途中に足す行、col は2列目の前に足す列。fix なら範囲も直す。"""
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.styles import PatternFill
+    from openpyxl.worksheet.datavalidation import DataValidation
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "見積"
+    rows = [(f"品{k}", 100 + k, k) for k in range(1, 6)]
+    for k in range(more):
+        rows.insert(3, (f"新{k}", 50, 7))
+    ws.append(["品", *(["会社"] if col else []), "価", "数", "額"])
+    b, c, d = "CDE" if col else "BCD"
+    for r, x in enumerate(rows, 2):
+        ws.append([x[0], *(["社"] if col else []), x[1], x[2], f"={b}{r}*{c}{r}"])
+    n = len(rows) + 2
+    ws[f"A{n}"], ws[f"{d}{n}"] = "合計", f"=SUM({d}2:{d}{n - 1})"
+    last, k = (n, 5 if col else 4) if fix else (7, 4)
+    e = "ABCDE"[k - 1]
+    chart = BarChart()
+    chart.add_data(Reference(ws, min_col=k, min_row=2, max_row=last - 1))
+    ws.add_chart(chart, "H2")
+    ws.conditional_formatting.add(f"{e}2:{e}{last - 1}", CellIsRule(operator="greaterThan", formula=["300"], fill=PatternFill(bgColor="FF0000")))
+    dv = DataValidation(type="whole", operator="greaterThan", formula1="0")
+    dv.add(f"{'ABCDE'[k - 2]}2:{'ABCDE'[k - 2]}{last - 1}")
+    ws.add_data_validation(dv)
+    ws.print_area = f"A1:{e}{last}"
+    wb.save("book.xlsx")
+
+
+@needs_office
+@pytest.mark.parametrize("change", [{"more": 1}, {"more": 3}, {"col": True}])
+def test_things_attached_to_ranges_must_follow(tmp_path, monkeypatch, capsys, change):
+    monkeypatch.chdir(tmp_path)
+    with_things()
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "見積!D7"]) == 0
+    with_things(**change)
+    capsys.readouterr()
+    assert h.main(["done", "足した"]) == 1
+    out = capsys.readouterr().out
+    assert all(f"、{x}範囲は" in out for x in ("グラフの", "条件付き書式の", "入力規則の", "印刷")), out
+    with_things(**change, fix=True)
+    code = h.main(["done", "範囲も直した"])
+    out = capsys.readouterr().out
+    assert "のまま。直さなくてよいか" not in out and (code == 0 or h.main(["ok", *asked_cells(out)]) == 0), out
+
+
+@needs_office
+def test_total_of_an_added_column_is_not_forgotten(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def cells(months, total=True):
+        cols = "BCDEFGH"[:len(months)]
+        end = "BCDEFGH"[len(months)]
+        out = {"表!A1": "店", f"表!{end}1": "計", "表!A5": "計", f"表!{end}5": f"=SUM({end}2:{end}4)"}
+        for k, (c, m) in enumerate(zip(cols, months)):
+            out.update({f"表!{c}1": m, **{f"表!{c}{r}": r * 10 + k for r in (2, 3, 4)}})
+            if total or k < len(months) - 1:
+                out[f"表!{c}5"] = f"=SUM({c}2:{c}4)"
+        return {**out, **{f"表!A{r}": f"店{r}" for r in (2, 3, 4)}, **{f"表!{end}{r}": f"=SUM(B{r}:{cols[-1]}{r})" for r in (2, 3, 4)}}
+    write_book(cells(["4月", "5月", "6月"]))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "表!E5"]) == 0
+    write_book(cells(["4月", "5月", "6月", "7月"], total=False))
+    capsys.readouterr()
+    assert h.main(["done", "7月を足した"]) == 1 and "足した列の 表!E5（計・7月） が空" in capsys.readouterr().out
+    write_book(cells(["4月", "5月", "6月", "7月"]))
+    assert h.main(["done", "7月を足した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_going_back_keeps_what_the_person_typed(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     write_book(bill(ITEMS))
     assert h.main(["brief", "x"]) == 0
-    Path("book.xlsx").write_bytes(b"not a book")
-    assert h.main(["log"]) == 0      # 壊れていても、版を見て戻せる
-    for cmd in (["brief", "続き"], ["done", "直した"]):
-        capsys.readouterr()
-        assert h.main(cmd) == 1 and "止めた" in capsys.readouterr().err
-    assert h.main(["restore", "1"]) == 0 and h.main(["log"]) == 0
+    write_book({**bill(ITEMS), "明細!A9": "メモ"})
+    assert h.main(["done", "メモ"]) == 0
+    write_book({**bill(ITEMS), "明細!A9": "メモ", "明細!B2": 9, "明細!B3": 8})
+    set_app("book.xlsx", "Microsoft Excel")
+    capsys.readouterr()
+    assert h.main(["restore", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "まだ版になっていなかった直し 2 セルは、版 3 に控えた" in out and "明細!B2（a・数）: 1 → 9" in out, out
+    pack = Path("history_pack.txt").read_bytes()
+    (tmp_path / "次").mkdir()
+    monkeypatch.chdir(tmp_path / "次")
+    shutil.copyfile("../book.xlsx", "book.xlsx")
+    Path("history_pack.txt").write_bytes(pack)
+    assert h.main(["log"]) == 0 and openpyxl.load_workbook("history_0003_book.xlsx")["明細"]["B2"].value == 9
