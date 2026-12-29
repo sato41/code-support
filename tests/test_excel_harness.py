@@ -3884,3 +3884,148 @@ def test_going_back_keeps_what_the_person_typed(tmp_path, monkeypatch, capsys):
     shutil.copyfile("../book.xlsx", "book.xlsx")
     Path("history_pack.txt").write_bytes(pack)
     assert h.main(["log"]) == 0 and openpyxl.load_workbook("history_0003_book.xlsx")["明細"]["B2"].value == 9
+
+
+@needs_office
+def test_one_bad_number_does_not_lose_the_others(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({**bill(ITEMS), "明細!A6": "日の数", "明細!D6": "=DAY(TODAY())+D5"})
+    assert h.main(["brief", "x"]) == 0
+    capsys.readouterr()
+    assert h.main(["ok", "明細!D5", "明細!D6", "明細!A2", "明細!D2"]) == 0
+    out = capsys.readouterr().out
+    assert "覚えられなかったもの" in out and "明細!D6 は、今日の日付か乱数" in out and "明細!A2" in out
+    assert remembered() == ["明細!D2 = 10", "明細!D5 = 140"] and h.Project(tmp_path).version()["n"] == 2
+    assert h.main(["ok", "明細!D6"]) == 1 and "覚えられない" in capsys.readouterr().err
+
+
+def table_file(path="book.xlsx"):
+    """ブックの中のテーブルの (範囲, 絞り込みの範囲, 列名)。"""
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        x = z.read(next(n for n in z.namelist() if n.startswith("xl/tables/"))).decode()
+    return re.search(r'<table [^>]*?ref="([^"]+)"', x)[1], re.search(r'<autoFilter [^>]*?ref="([^"]+)"', x)[1], re.findall(r'<tableColumn [^>]*?name="([^"]+)"', x)
+
+
+@needs_office
+def test_table_headings_and_columns_stay_in_step(tmp_path, monkeypatch, capsys):
+    from openpyxl.worksheet.table import Table
+    monkeypatch.chdir(tmp_path)
+    write_book({"表!A1": "品", "表!B1": "数", "表!C1": "額", **{f"表!A{r}": f"p{r}" for r in (2, 3, 4)}, **{f"表!B{r}": r for r in (2, 3, 4)}, **{f"表!C{r}": f"=B{r}*2" for r in (2, 3, 4)}, "計!A1": "計", "計!B1": "=SUM(表!C2:C4)"})
+    wb = openpyxl.load_workbook("book.xlsx")
+    t = Table(displayName="一覧", ref="A1:C4")
+    wb["表"].add_table(t)
+    wb.save("book.xlsx")
+    assert table_file() == ("A1:C4", "A1:C4", ["品", "数", "額"])
+    assert h.main(["brief", "x"]) == 0
+
+    def change(f):
+        wb = openpyxl.load_workbook("book.xlsx")
+        f(wb["表"])
+        wb.save("book.xlsx")
+    change(lambda ws: ws.__setitem__("C1", "合計額"))
+    assert table_file()[2] == ["品", "数", "合計額"] and h.main(["done", "見出しを変えた"]) == 0, capsys.readouterr().out
+
+    def insert(ws, fix):
+        ws.insert_cols(2)
+        ws["B1"] = "色"
+        for r in (2, 3, 4):
+            ws[f"B{r}"], ws[f"D{r}"] = "赤", f"=C{r}*2"
+        if fix:
+            ws.tables["一覧"].ref = "A1:D4"
+        ws.parent["計"]["B1"] = "=SUM(表!D2:D4)"
+    before = Path("book.xlsx").read_bytes()
+    change(lambda ws: insert(ws, False))
+    capsys.readouterr()
+    assert h.main(["done", "色の列を足した"]) == 1 and "テーブル" in capsys.readouterr().out
+    Path("book.xlsx").write_bytes(before)
+    change(lambda ws: insert(ws, True))
+    assert table_file() == ("A1:D4", "A1:D4", ["品", "色", "数", "合計額"]) and h.main(["done", "色の列を足した"]) == 0, capsys.readouterr().out
+    change(lambda ws: ws.__setitem__("B1", None))
+    assert h.main(["done", "見出しを消した"]) == 1 and "見出しと列名が合っていない" in capsys.readouterr().out
+
+
+@needs_office
+def test_one_shape_can_be_removed_by_name(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    add_shapes("book.xlsx", ["注意書き", "二つ目"])
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb.save("book.xlsx")
+    h.main(["done", "注意書きを消した"])
+    words = re.search(r'--removed-ok "(図形「注意書き」は要らない)"', capsys.readouterr().out)[1]
+    openpyxl.load_workbook("book.xlsx").save("book.xlsx")
+    assert h.main(["done", "注意書きを消した", "--removed-ok", words]) == 0, capsys.readouterr().out
+    import zipfile
+    with zipfile.ZipFile("book.xlsx") as z:
+        text = "".join(z.read(n).decode() for n in z.namelist() if "drawings/drawing" in n)
+    assert "二つ目" in text and "注意書き" not in text
+
+
+@needs_office
+def test_roomy_ranges_are_not_asked_about(tmp_path, monkeypatch, capsys):
+    from openpyxl.worksheet.datavalidation import DataValidation
+    monkeypatch.chdir(tmp_path)
+
+    def make_(items):
+        write_book(bill(items))
+        wb = openpyxl.load_workbook("book.xlsx")
+        dv = DataValidation(type="whole", operator="greaterThan", formula1="0")
+        dv.add("B2:B200")
+        wb["明細"].add_data_validation(dv)
+        wb.save("book.xlsx")
+    make_(ITEMS)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "明細!D5"]) == 0
+    make_([ITEMS[0], ("新", 1, 1), *ITEMS[1:]])
+    assert h.main(["done", "途中に1行足した"]) == 0, capsys.readouterr().out
+
+
+def customers(n=30):
+    return {"顧客!A1": "名", "顧客!B1": "町", "顧客!C1": "数", **{f"顧客!A{r}": f"客{r}" for r in range(2, n + 2)}, **{f"顧客!B{r}": f"{r % 4}町" for r in range(2, n + 2)}, **{f"顧客!C{r}": r for r in range(2, n + 2)}}
+
+
+@needs_office
+def test_overwritten_note_and_missing_rows_are_shown(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({**customers(), "顧客!D17": "7月に移転"})
+    assert h.main(["brief", "x"]) == 0
+    write_book({**customers(), "顧客!D1": "ランク", **{f"顧客!D{r}": "ABC"[r % 3] + "ランク" for r in range(2, 32) if r not in (9, 22)}})
+    capsys.readouterr()
+    assert h.main(["done", "ランクを足した"]) == 0
+    out = capsys.readouterr().out
+    assert "もとの中身を書きつぶした: 顧客!D17「7月に移転」" in out and "空のままの行が 2 ある: 顧客!D9（" in out and "顧客!D22" in out, out
+    assert "顧客!D31" in out      # 最後に変えた所も見せる
+
+
+@needs_office
+def test_sorting_does_not_look_like_a_moved_range(tmp_path, monkeypatch, capsys):
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.styles import PatternFill
+    monkeypatch.chdir(tmp_path)
+
+    def make_(order):
+        cells = {k: v for k, v in customers(10).items() if k.endswith("1") and len(k) == 5}
+        for r, x in enumerate(order, 2):
+            cells.update({f"顧客!A{r}": f"客{x}", f"顧客!B{r}": f"{x % 4}町", f"顧客!C{r}": x * 7 % 11})
+        write_book(cells)
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["顧客"].conditional_formatting.add("C2:C11", CellIsRule(operator="greaterThan", formula=["5"], fill=PatternFill(bgColor="FF0000")))
+        wb.save("book.xlsx")
+    make_(range(1, 11))
+    assert h.main(["brief", "x"]) == 0
+    for order in (sorted(range(1, 11), key=lambda x: x * 7 % 11), range(10, 0, -1), [10, *range(1, 10)]):
+        make_(order)
+        capsys.readouterr()
+        assert h.main(["done", f"並べ替えた {order}"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_time_below_a_number_is_not_text(tmp_path, monkeypatch, capsys):
+    import datetime
+    monkeypatch.chdir(tmp_path)
+    cells = {"設定!A1": "時給", "設定!B1": 1500, "計!A1": "計", "計!B1": "=設定!B1*2"}
+    write_book(cells)
+    assert h.main(["brief", "x"]) == 0
+    write_book({**cells, "設定!A2": "所定", "設定!B2": datetime.time(8, 0)})
+    assert h.main(["done", "時刻を足した"]) == 0, capsys.readouterr().out

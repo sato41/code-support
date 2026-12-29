@@ -66,12 +66,13 @@ try:
     from openpyxl.cell.rich_text import CellRichText
     from openpyxl.cell.text import Text
     from openpyxl.formula import Tokenizer
-    from openpyxl.utils import FORMULAE, column_index_from_string, get_column_letter
+    from openpyxl.utils import range_boundaries, FORMULAE, column_index_from_string, get_column_letter
     from openpyxl.utils.datetime import to_excel
     from openpyxl.packaging.relationship import Relationship
     from openpyxl.workbook._writer import WorkbookWriter
     from openpyxl.worksheet._reader import WorksheetReader, WorkSheetParser
     from openpyxl.worksheet.datavalidation import DataValidation, DataValidationList
+    from openpyxl.worksheet.table import TableColumn
     from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
     from openpyxl.worksheet.worksheet import Worksheet
@@ -310,6 +311,32 @@ def parse_extensions(self, element, inner=WorkSheetParser.parse_extensions):
         self.data_validations.dataValidation.append(dv)
 
 
+def head_text(v) -> str:
+    """テーブルの列名として比べるための、見出しの文字（改行の書き方の違いをそろえる）。"""
+    return re.sub(r"_x000[aAdD]_|\r?\n", "\n", "" if v is None else str(v))
+
+
+def write_tables(self, inner=sheet_writer.WorksheetWriter.write_tables):
+    """テーブル（Ctrl+T の表）の列名と絞り込みの範囲を、見出しのセルと表の範囲にそろえてから書く。ずれたまま書くと、Excel が開くときに修復を求める。"""
+    for t in self.ws.tables.values():
+        if not t.tableColumns or t.headerRowCount == 0:
+            continue
+        c1, r1, c2, r2 = range_boundaries(t.ref)
+        names = [head_text(self.ws.cell(r1, c).value) for c in range(c1, c2 + 1)]
+        if all(names) and len({x.lower() for x in names}) == len(names) and names != [head_text(x.name) for x in t.tableColumns]:
+            had = {head_text(x.name): x for x in t.tableColumns}
+            same_width = len(names) == len(t.tableColumns)
+            new = [had.get(x) or (t.tableColumns[k] if same_width and head_text(t.tableColumns[k].name) not in names else TableColumn(id=0, name=x)) for k, x in enumerate(names)]
+            for k, (x, col) in enumerate(zip(names, new), 1):
+                col.id = k
+                if head_text(col.name) != x:
+                    col.name = x.replace("\n", "_x000a_")
+            t.tableColumns = new
+        if t.autoFilter:
+            t.autoFilter.ref = f"{get_column_letter(c1)}{r1}:{get_column_letter(c2)}{r2 - (t.totalsRowCount or 0)}"
+    inner(self)
+
+
 def check_string(self, value, inner=XlCell.check_string):
     return value if isinstance(value, Kept) else inner(self, value)
 
@@ -374,6 +401,7 @@ def write_rels(self, inner=WorkbookWriter.write_rels):
 WorksheetReader.bind_merged_cells, WorksheetReader.bind_hyperlinks, Worksheet.unmerge_cells = bind_merged_cells, bind_hyperlinks, unmerge_cells
 openpyxl.reader.excel.read_rich_text = read_rich_text
 WorkSheetParser.parse_extensions = parse_extensions
+sheet_writer.WorksheetWriter.write_tables = write_tables
 openpyxl.reader.excel.read_string_table, WorkSheetParser.parse_cell, XlCell.check_string = read_string_table, parse_cell, check_string
 cell_writer._set_attributes, sheet_writer.write_cell = set_attributes, write_cell
 ExcelWriter._write_worksheets, WorkbookWriter.write_rels = write_worksheets, write_rels
@@ -533,6 +561,7 @@ class Book:
         self.rich: set[Cell] = set()      # 文字の一部だけに色や太字の付いたセル
         self.blanks: list[Cell] = []      # 空の文字（""）が入ったセル。空のセルとは違い、COUNTA などで数えられる
         self.ruby: dict[str, list[Cell]] = collections.defaultdict(list)      # ふりがなの付いた文字 → 場所
+        self.bad_tables: list[str] = []      # 見出しのセルと列名がずれた表
         self.tables: dict[str, tuple] = {}      # 名前 → (範囲, 列名, 見出しの行数, 集計の行数)
         self.rules: dict[tuple, str] = {}      # (シート, 範囲) → 入力規則の中身
         self.rule_formulas: dict[tuple, list[str]] = {}
@@ -551,6 +580,11 @@ class Book:
             for m in ws.merged_cells.ranges:
                 self.under += [c for k in within(ws._cells, m) if k != (m.min_row, m.min_col) and (c := (ws.title, *k)) in self.cells]
             for t in ws.tables.values():
+                if t.headerRowCount != 0 and t.tableColumns:
+                    c1, r1, c2, _ = range_boundaries(t.ref)
+                    heads = [ws._cells[r1, c].value if (r1, c) in ws._cells else None for c in range(c1, c2 + 1)]
+                    if [head_text(x) for x in heads] != [head_text(x.name) for x in t.tableColumns] or not all(isinstance(x, str) and x for x in heads) or len({str(x).lower() for x in heads}) < len(heads):
+                        self.bad_tables.append(f"{t.displayName}（{ws.title}!{t.ref}）: 見出しのセルは {'・'.join(short(x, 12) for x in heads[:8])}、テーブルの列名は {'・'.join(short(x.name, 12) for x in t.tableColumns[:8])}")
                 cols = [x.name.lower() for x in t.tableColumns] or [str(x.value).lower() for x in ws[t.ref][0]]
                 self.tables[t.displayName.lower()] = (parse_ref(t.ref, ws.title), cols, 1 if t.headerRowCount is None else t.headerRowCount,
                                                       t.totalsRowCount or 0)
@@ -978,12 +1012,25 @@ def put_back_extras(old: Path, new: Path) -> int:
     return count
 
 
-def put_back_shapes(old: Path, new: Path) -> int:
+def by_office(path: Path) -> bool:
+    """LibreOffice で保存したブックか（AI が変換したもの。本人の手直しとはみなさない）。"""
+    with zipfile.ZipFile(path) as z:
+        return "docProps/app.xml" in z.namelist() and b"LibreOffice" in z.read("docProps/app.xml")
+
+
+def shape_text(x: bytes) -> str:
+    """図形の中の文字（無ければ名前）。"""
+    got = "".join(html.unescape(t.decode("utf-8", "replace")) for t in re.findall(rb"<a:t>([^<]*)</a:t>", x))
+    return short(got, 20) or next((html.unescape(t.decode("utf-8", "replace")) for t in re.findall(rb'<xdr:cNvPr [^>]*name="([^"]*)"', x)), "図形")
+
+
+def put_back_shapes(old: Path, new: Path, words: str = "") -> list[str]:
     """openpyxl で保存すると落ちる図形（テキストボックス・矢印など）を、前のブックから戻す。openpyxl で保存したのでなければ、本人が消したものなので戻さない。"""
     if not by_openpyxl(new):
-        return 0
+        return []
+    gone_all = bool(re.search("図形|吹き出し|矢印|テキストボックス", words)) and "「" not in words
     with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
-        was, now, files, count = drawings(a), drawings(b), {}, 0
+        was, now, files, count = drawings(a), drawings(b), {}, []
         names = {v: k for k, v in renamed_sheets(Book(old), Book(new)).items()} if any(src and x not in now for x, (_, src) in was.items()) else {}
         for sheet, (_, src) in was.items():
             sheet = names.get(sheet, sheet)
@@ -998,13 +1045,13 @@ def put_back_shapes(old: Path, new: Path) -> int:
             keep = []
             for m in ANCHOR.finditer(data):
                 x = re.sub(rb"<a:hlinkClick\b[^>]*/>", b"", m[0])
-                if SHAPE.search(x) and not re.search(rb"\br:(?:id|embed|link)=|compatExt", x):      # 画像を含む図形は、画像の部品も要るので戻せない
+                if SHAPE.search(x) and not re.search(rb"\br:(?:id|embed|link)=|compatExt", x) and not gone_all and f"「{shape_text(x)}」" not in words:      # 画像を含む図形は、画像の部品も要るので戻せない
                     had = set(re.findall(rb"xmlns:\w+(?==)", x[:x.find(b">")]))
                     more = b" ".join(y for y in spaces.split(b" ") if y.split(b"=")[0] not in had)
                     keep.append(re.sub(rb"^<xdr:\w+", lambda k: k[0] + b" " + more, x, count=1))
             if not keep:
                 continue
-            count += len(keep)
+            count += [shape_text(x) for x in keep]
             body = b"".join(keep)
             if to:
                 files[to] = re.sub(rb"</((?:\w+:)?wsDr)>\s*$", lambda k: body + k[0], b.read(to))
@@ -1023,7 +1070,7 @@ def put_back_shapes(old: Path, new: Path) -> int:
             types = files.get("[Content_Types].xml", b.read("[Content_Types].xml"))
             files["[Content_Types].xml"] = types.replace(b"</Types>", f'<Override PartName="/xl/drawings/drawing{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>'.encode())
         if not count:
-            return 0
+            return []
         tmp = new.with_name(new.name + ".tmp")
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as c:
             for i in b.infolist():
@@ -1038,7 +1085,7 @@ def put_back_shapes(old: Path, new: Path) -> int:
         openpyxl.load_workbook(io.BytesIO(tmp.read_bytes())).close()
     except Exception:
         tmp.unlink()
-        return 0
+        return []
     tmp.replace(new)
     return count
 
@@ -1458,7 +1505,7 @@ class Project:
             return False
         sha = digest(self.book_path.read_bytes())
         try:
-            if any(v["files"].get(self.state["book"]) == sha for v in self.state["versions"]) or by_openpyxl(self.book_path):
+            if any(v["files"].get(self.state["book"]) == sha for v in self.state["versions"]) or by_openpyxl(self.book_path) or by_office(self.book_path):
                 return False
         except Stop:      # 壊れていても、log で版を見て戻せるように
             return False
@@ -1909,6 +1956,7 @@ def attached(b: Book) -> set[tuple[str, Box]]:
     """式のほかに、範囲に付いているもの: グラフ・条件付き書式・入力規則・印刷範囲。行や列を足しても、openpyxl では付いて来ない。"""
     out = {("グラフ", x) for t in chart_texts(b.path) if t.startswith("参照 ") and (x := parse_ref(t[3:], None))}
     out |= {("条件付き書式", x) for x, t in b.layout if t.startswith("条件付き書式")}
+    out |= {("結合", x) for x, t in b.layout if t.startswith("結合 ")} | {("テーブル", t[0]) for t in b.tables.values()}
     for k in b.rules:
         out |= {("入力規則", x) for x in b.rule_boxes(k)} | {("入力規則の候補", x) for x in b.rule_refs(k)[0]}
     for (s, k), v in b.names.items():
@@ -1921,6 +1969,16 @@ def not_followed(old: Book, new: Book, ch: dict[Cell, tuple]) -> tuple[list[tupl
     """行や列を足したのに、元の範囲のままのグラフ・書式など。(中身がずれたもの, 続きに行が足されただけのもの)"""
     moved, grown = [], []
     touched = {c[0] for c in ch}
+
+    @functools.lru_cache(maxsize=None)
+    def same_rows(s: str, r1: int, r2: int, k1: int, k2: int) -> bool:
+        """範囲の行の集まりが、前も今も同じ（並べ替えただけ）か。"""
+        def rows(b: Book) -> collections.Counter:
+            got = collections.defaultdict(list)
+            for c in b.pick([(s, r1, k1, r2, k2)]):
+                got[c[1]].append((c[2], pattern(b.formulas[c], c[1], c[2]) if c in b.formulas else repr(b.cells[c])))
+            return collections.Counter(tuple(sorted(x)) for x in got.values())
+        return rows(old) == rows(new)
     for kind, b in sorted(attached(old) & attached(new)):
         s = b[0]
         if s not in touched or s not in old.sheets:
@@ -1929,18 +1987,48 @@ def not_followed(old: Book, new: Book, ch: dict[Cell, tuple]) -> tuple[list[tupl
         table = next((t for t in tables if t[0] <= b[2] <= t[1]), None)
         if not table:
             continue
+        if same_rows(s, b[1], b[3], table[0], table[1]):
+            continue
         rows, weak_r = table[2], table[3]
         r = [x for x in range(b[1], min(b[3], b[1] + 5000) + 1) if x in rows and x not in weak_r]
         k = [x for x in range(b[2], b[4] + 1) if x in cols and x not in weak_c]
-        to = (s, rows[r[0]] - (r[0] - b[1]), cols[k[0]] - (k[0] - b[2]), rows[r[-1]] + b[3] - r[-1], cols[k[-1]] + b[4] - k[-1]) if r and k else b
+        to = b
+        if r and k:
+            y, x = [rows[n] for n in r], [cols[n] for n in k]
+            to = (s, min(y) - (r[0] - b[1]), min(x) - (k[0] - b[2]), max(y) + b[3] - r[-1], max(x) + b[4] - k[-1])
+            if min(to[1:]) < 1 or y != sorted(y) and max(y) <= b[3]:
+                to = b
+        if to[1:3] == b[1:3] and to[4] == b[4] and to[3] != b[3] and kind != "結合" and not new.pick_some([(s, b[3] + 1, b[2], max(to[3], b[3]), b[4])], 1) and not old.pick_some([(s, b[3], b[2], b[3], b[4])], 1):
+            continue      # 余裕を持たせた範囲で、今も全部入っている
         if to != b and (kind != "印刷範囲" or to[3] > b[3] or to[4] > b[4]):
             moved.append(([(s, b[1], b[2])], f"行や列を足して中身が {box_text(to)} へ移ったのに、{'印刷' if kind == '印刷範囲' else kind + 'の'}範囲は {box_text(b)} のまま。直さなくてよいか"))
             continue
         came = set(rows.values())
         x, y = [(s, n, b[2]) for n in (b[3] + 1, b[3])]
-        if kind != "印刷範囲" and b[3] > b[1] and b[3] + 1 not in came and x in new.cells and y in new.cells and (is_number(new.cells[x]) or x in new.formulas) == (is_number(new.cells[y]) or y in new.formulas):
+        if kind not in ("印刷範囲", "結合") and b[3] > b[1] and b[3] + 1 not in came and x in new.cells and y in new.cells and (is_number(new.cells[x]) or x in new.formulas) == (is_number(new.cells[y]) or y in new.formulas):
             grown.append(f"{kind} {box_text(b)}")
     return moved[:6], grown
+
+
+def filled_over(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Cell]) -> list[str]:
+    """列にまとめて値を入れたとき、もとの中身を書きつぶした所と、空のまま残った所。"""
+    out, came, cols = [], set(gone.values()), collections.defaultdict(list)
+    slid = came_from(old, new, {c[0] for c in ch})
+    for c in ch:
+        if c in new.cells and c not in came and c not in slid and c not in old.cells:
+            cols[c[0], c[2]].append(c[1])
+    for (s, k), rows in sorted(cols.items()):
+        if len(rows) < 3 or s not in old.sheets:
+            continue
+        top, end = min(rows), max(rows)
+        lost = [c for r in range(top, end + 1) if (c := (s, r, k)) in ch and c in old.cells and c not in gone and c not in slid and old.cells[c] not in new.cells.values()] if len(rows) <= 5000 else []
+        if lost and len(lost) * 2 < len(rows):
+            out.append("もとの中身を書きつぶした: " + "、".join(f"{a1(c)}「{short(old.cells[c], 40)}」" for c in lost[:4]) + (f" ほか {len(lost) - 4}" if len(lost) > 4 else "") + "。消してよいかを本人に聞く")
+        beside = [r for r in range(top, end + 60) if (s, r, k) not in new.cells and (s, r, k - 1) in new.cells and (s, r, 1 if k > 2 else k - 1) in new.cells and not TOTAL.search(row_name(new, (s, r, k)))]
+        beside = [r for r in beside if r < end or all((s, x, k - 1) in new.cells for x in range(end, r))]
+        if beside and k > 1 and len(beside) < len(rows):
+            out.append(f"まとめて入れた {get_column_letter(k)} 列（{s}!{get_column_letter(k)}{top}〜{end}）に、空のままの行が {len(beside)} ある: " + "、".join(a1((s, r, k)) + label(new, (s, r, k)) for r in beside[:4]) + "。入れ忘れでないかを見る")
+    return out[:6]
 
 
 def left_empty(old: Book, new: Book, ch: dict[Cell, tuple]) -> list[tuple[list[Cell], str]]:
@@ -2312,7 +2400,9 @@ def show_changes(ch: dict[Cell, tuple], limit: int, book: Book | None = None) ->
                 pattern(fb, c[1], c[2]) if fb else b if b is None else "値", bool(fa or fb) or c)
     rows = [f"{box_text(b)}{f'（{len(m)}セル）' if len(m) > 1 else label(book, m[0]) if book else ''}: {two(*ch[m[0]])}"
             for b, m in groups(ch, kind)]
-    return rows[:limit] + ([f"…ほか {len(rows) - limit} か所（diff --all で全部）"] if len(rows) > limit else [])
+    if len(rows) > limit + 2:
+        rows = [*rows[:limit - 2], f"…ほか {len(rows) - limit} か所（diff --all で全部）", rows[(limit - 2 + len(rows)) // 2], rows[-1]]
+    return rows
 
 
 # ---- 影響と点検 ---------------------------------------------------------------
@@ -2891,7 +2981,7 @@ def ok(p: Project, book: Book, refs: list[str], was: str | None = None) -> int:
             return 0
         if len(refs) != 1 or not hits:
             raise Stop(f"「{was}」は覚えていない。ok 新しい場所 --from 元の場所 の形で、1つずつ書く")
-    learned = False
+    learned, bad = False, []      # 1つ覚えられなくても、ほかは覚える
     for r in refs:
         b = parse_ref(r, None)
         c = b[:3] if b else None
@@ -2907,14 +2997,18 @@ def ok(p: Project, book: Book, refs: list[str], was: str | None = None) -> int:
             print(f"このままでよいと記録した: {cell_name(c)}。{'今日の日付か乱数で毎回変わる' if moving else '式でなくなった'}ので、覚えている数字からは外した")
             continue
         if not b or c not in book.formulas or b[1:3] != b[3:5]:
-            raise Stop(f"「{r}」は、計算式の入ったセルではない（例: ok 集計!B8 まとめ!C9）")
+            bad.append(f"「{r}」は、計算式の入ったセルではない（例: ok 集計!B8 まとめ!C9）")
+            continue
         if known.get(c) in ERRORS or known.get(c) in (None, ""):
-            raise Stop(f"{r} は、いまエラーか空なので覚えられない")
+            bad.append(f"{r} は、いまエラーか空なので覚えられない")
+            continue
         item = next((i for i in items if any(inside(c, x) for x in i.boxes)), None)
         if item is None:
-            raise Stop(f"{r} を受け持つ項目が {SPEC} に無い")
+            bad.append(f"{r} を受け持つ項目が {SPEC} に無い")
+            continue
         if moving:
-            raise Stop(f"{r} は、今日の日付か乱数で毎回変わる（{a1(moving[0])}）ので覚えられない。別の数字を選ぶ")
+            bad.append(f"{r} は、今日の日付か乱数で毎回変わる（{a1(moving[0])}）ので覚えられない。別の数字を選ぶ")
+            continue
         new = answer(c, known[c])
         old = olds[0][1] if olds else None
         if old:
@@ -2936,6 +3030,10 @@ def ok(p: Project, book: Book, refs: list[str], was: str | None = None) -> int:
         print(f"覚えた: {cell_name(c)}{label(book, c)} = {result_text(known[c])}")
         if old and not was and at and renamed(p.base_book, book, at, c):
             print(f"  前に覚えていた{label(p.base_book, at)}は、これからは見張らない。続けて見張るなら ok 今の場所 で覚える")
+    if bad and not learned:
+        raise Stop("\n  ".join(bad))
+    if bad:
+        print("■ 覚えられなかったもの（ほかは覚えた）:\n  " + "\n  ".join(bad))
     if not learned:
         return 0
     print("次からは、式を変えてこの数字が動いたら done が止める")
@@ -3011,8 +3109,9 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
         by_openpyxl(p.book_path)      # 壊れたファイルなら、ここで止まる
     if p.source is None and p.book_path.exists() and none_added(p.look_base(), p.book_path) and not chart_texts(p.look_base())["None"]:
         fix_none(p.book_path)
-    if p.source is None and p.book_path.exists() and not re.search("図|矢印|テキスト", removed_ok or "") and (n := put_back_shapes(p.look_base(), p.book_path)):
-        print(f"保存で落ちた図形 {n} 個を、前のブックから戻した（位置は前のまま。行や列を足したなら、本人が Excel で見て動かす）")
+    if p.source is None and p.book_path.exists() and (back_ := put_back_shapes(p.look_base(), p.book_path, removed_ok or "")):
+        print(f"保存で落ちた図形 {len(back_)} 個を、前のブックから戻した（{'、'.join(f'「{x}」' for x in back_[:5])}。位置は前のまま。行や列を足したなら、本人が Excel で見て動かす）。"
+              f"消すよう頼まれたものなら done に --removed-ok \"図形「{back_[0]}」は要らない\" を付ける")
     if p.source is None and p.book_path.exists() and not re.search("スパークライン|グラフ", removed_ok or "") and put_back_extras(p.look_base(), p.book_path):
         print("保存で落ちたスパークラインを、前のブックから戻した（場所は前のまま。行や列を動かしたなら、本人が Excel で見る）")
     book = p.build()
@@ -3565,6 +3664,9 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             (warn if o.startswith("追えない") or was_bad and o in old.rule_refs(k)[1] else ng).append(f"入力規則 {k[0]}!{k[1]}: {o}")
         if book.rules[k].startswith("list") and boxes and not book.pick(boxes):
             (warn if was_bad and not old.pick(old.rule_refs(k)[0]) else ng).append(f"入力規則 {k[0]}!{k[1]}: 候補の範囲 {'、'.join(map(box_text, boxes))} が空")
+    if easy and (torn := [x for x in book.bad_tables if x not in old.bad_tables]):
+        ng.append(f"テーブル（Ctrl+T の表）の見出しと列名が合っていない: {'、'.join(torn[:3])}。Excel が開くときに修復を求める。見出しは、重ならない文字にする（空や数は使えない）。"
+                  f"列を足したなら表の範囲（ws.tables[名前].ref）も直し、先頭に import {MODULE} と書いたコードで保存し直すと、列名がそろう")
     if broken := [k[1] for k, v in book.names.items() if "#REF!" in v]:
         warn.append(f"壊れた名前の定義: {'、'.join(broken[:5])}")
     loops = book.loops()
@@ -3634,6 +3736,8 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             """すぐ上の、今回は変えていない値。"""
             for r in range(c[1] - 1, max(0, c[1] - 60), -1):
                 x = (c[0], r, c[2])
+                if x not in book.cells and not any((c[0], r, k) in book.cells for k in range(max(1, c[2] - 8), c[2] + 9)):
+                    return None
                 if x in book.cells and (before_(x) == book.cells[x] or not isinstance(book.cells[x], str)):
                     return book.cells[x]
             return None
@@ -3646,6 +3750,8 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             if c in slid_from and old.cells.get(slid_from[c]) == book.cells[c]:
                 continue      # 行や列ごとずれて来ただけ
             text, was_ = str(book.cells[c]).strip(), before_(c)
+            if re.fullmatch(r"\d\d:\d\d:\d\d(?:\.\d+)?|\d{4}-\d\d-\d\dT[\d:.]+", text):      # 時刻や日付として入っている
+                continue
             if isinstance(was_, str) and not formula_of(was_) and not re.match(r"\d{4}-\d\d-\d\d|\d\d:\d\d:\d\d", was_) and (unit(was_.strip()) or not unit(text)):
                 continue      # 前から文字の欄（「60日」→「30日」など）
             if isinstance(v, str) and re.match(r"\d{4}-\d\d-\d\d", v) and (as_time(text) and "/" in text or re.fullmatch(r"\d{1,2}/\d{1,2}|(?:\d{4}年)?\d{1,2}月\d{1,2}日", text)) or number(v) and plain(text):
@@ -3663,6 +3769,8 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             ng.append(f"数や日付が、文字として入っている: {some(wrong)}（例: {short(book.cells[wrong[0]], 20)}）。合計などに入らないので、数か日付で入れ直す（「円」などは表示形式で付ける）")
         if bad_size := [c for c in book.formulas if c in ch and uneven(book, c)]:
             ng.append(f"SUMIFS などで、範囲の大きさがそろっていない: {some(bad_size)}。Excel ではエラーになる（IFERROR で隠れる）。同じ行数にそろえる")
+        for text in reversed(filled_over(old, book, ch, gone)):
+            warn.insert(0, text)
         slipped, grown = not_followed(old, book, ch)
         doubts += slipped
         if grown:
@@ -4646,8 +4754,8 @@ def command(a: argparse.Namespace) -> int:
             raise Stop(f"{p.state['book']} は {p.source.name} から作るので、{p.source.name} の先頭（import の後）に次の2行を足す:\n"
                        "from openpyxl.descriptors.nested import NestedText\n"
                        "NestedText.from_tree = lambda self, node: node.text or (\"\" if self.expected_type is str else None)")
-        if n := put_back_shapes(p.base(), p.book_path):
-            print(f"保存で落ちた図形 {n} 個を、前のブックから戻した（位置は前のまま。行や列を足したなら、本人が Excel で見て動かす）")
+        if back_ := put_back_shapes(p.base(), p.book_path):
+            print(f"保存で落ちた図形 {len(back_)} 個を、前のブックから戻した（位置は前のまま）")
         if chart_texts(p.base())["None"]:
             raise Stop("もとのグラフにも None という文字があるので、自動では直せない")
         if not none_added(p.base(), p.book_path):
