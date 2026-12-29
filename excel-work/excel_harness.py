@@ -51,6 +51,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
@@ -71,7 +72,7 @@ try:
     from openpyxl.packaging.relationship import Relationship
     from openpyxl.workbook._writer import WorkbookWriter
     from openpyxl.worksheet._reader import WorksheetReader, WorkSheetParser
-    from openpyxl.worksheet.dimensions import ColumnDimension, DimensionHolder
+    from openpyxl.worksheet.dimensions import ColumnDimension, DimensionHolder, RowDimension
     from openpyxl.worksheet.datavalidation import DataValidation, DataValidationList
     from openpyxl.worksheet.table import TableColumn
     from openpyxl.formatting.formatting import ConditionalFormatting
@@ -468,6 +469,17 @@ def bind_columns(self, inner=WorksheetReader.bind_col_dimensions):
             dims[new.index] = new
 
 
+def bind_rows(self, inner=WorksheetReader.bind_row_dimensions):
+    auto = {int(r): float(x["ht"]) for r, x in self.parser.row_dimensions.items() if "ht" in x and str(x.get("customHeight")).lower() not in ("1", "true")}
+    inner(self)
+    self.ws.auto_heights = auto
+
+
+def custom_height(self) -> bool:
+    """手で決めた高さか。openpyxl は高さのある行を全部そう書くので、Excel が自動で広げた行が固定されてしまう。"""
+    return self.ht is not None and getattr(self.parent, "auto_heights", {}).get(self.index) != self.ht
+
+
 def write_columns(self, inner=DimensionHolder.to_tree):
     """列の定義が重なっていれば、狭いほう（あとから直した1列）を残して、重ならないように書く。"""
     for d in self.values():
@@ -489,8 +501,17 @@ def write_columns(self, inner=DimensionHolder.to_tree):
     return el
 
 
+CELLS_ONLY = threading.local()      # load_cells の間だけ、その処理の中だけで立つ印
+
+
+def find_images(archive, part, inner=openpyxl.reader.excel.find_images):
+    return ([], []) if getattr(CELLS_ONLY, "on", False) else inner(archive, part)
+
+
 # このファイルを import したコードでも効く
+openpyxl.reader.excel.find_images = find_images
 WorksheetReader.bind_col_dimensions, DimensionHolder.to_tree = bind_columns, write_columns
+WorksheetReader.bind_row_dimensions, RowDimension.customHeight = bind_rows, property(custom_height)
 WorksheetReader.bind_merged_cells, WorksheetReader.bind_hyperlinks, Worksheet.unmerge_cells = bind_merged_cells, bind_hyperlinks, unmerge_cells
 openpyxl.reader.excel.read_rich_text = read_rich_text
 WorkSheetParser.parse_extensions = parse_extensions
@@ -646,6 +667,7 @@ class Book:
                 if m:
                     b = (ws.title, m.row + 1, m.col + 1, (n or m).row + 1, (n or m).col + 1)
                     self.layout.append((b, f"グラフ {box_text(b).rpartition('!')[2]}"))
+        self.filters = [b for ws in wb.worksheets if ws.auto_filter.ref and (b := parse_ref(ws.auto_filter.ref, ws.title))]
         self.iterate = bool(wb.calculation and wb.calculation.iterate)      # 反復計算（循環をわざと使う設定）
         self.cells: dict[Cell, object] = {}
         self.formats: dict[Cell, str] = {}
@@ -687,7 +709,7 @@ class Book:
             for (r, k), c in ws._cells.items():
                 if r in unseen and isinstance(c.value, str) and not c.value.startswith("=") and (r not in named or k < named[r][0]):
                     named[r] = (k, c.value)
-            self.views[ws.title] = {"rows": sorted(short(x, 20) for _, x in named.values()), "freeze": ws.freeze_panes, "widths": {k: x.width for k, x in ws.column_dimensions.items() if x.width != 13}, "looks": looks, "size": len(ws._cells), "paper": paper,
+            self.views[ws.title] = {"rows": sorted(short(x, 20) for _, x in named.values()), "freeze": ws.freeze_panes, "widths": {k: x.width for k, x in ws.column_dimensions.items() if x.width != 13}, "heights": {r: d.ht for r, d in ws.row_dimensions.items() if d.ht}, "looks": looks, "size": len(ws._cells), "paper": paper,
                                     "hidden": {str(ws._cells[next(r for r in range(1, 6) if (r, k) in ws._cells and ws._cells[r, k].value is not None), k].value) for k in hidden if any((r, k) in ws._cells and ws._cells[r, k].value is not None for r in range(1, 6))}}
             for (r, col), c in ws._cells.items():      # iter_rows は、離れた所に書式だけのセルがあると、間の空のセルを全部作って止まる
                 if isinstance(c.value, Kept):
@@ -1194,7 +1216,7 @@ def put_back_shapes(old: Path, new: Path, words: str = "") -> list[str]:
             keep = []
             for m in ANCHOR.finditer(data):
                 x = m[0]
-                if SHAPE.search(x) and not re.search(rb"\br:(?:id|embed|link)=|compatExt", HLINK.sub(b"", x)) and not gone_all and f"「{shape_text(x)}」" not in words:      # 画像を含む図形は、画像の部品も要るので戻せない
+                if SHAPE.search(x) and not re.search(rb"\br:(?:id|embed|link)=|compatExt|drawing/20\d\d/(?:time)?slicer", HLINK.sub(b"", x)) and not gone_all and f"「{shape_text(x)}」" not in words:      # 画像を含む図形は、画像の部品も要るので戻せない
                     had = set(re.findall(rb"xmlns:\w+(?==)", x[:x.find(b">")]))
                     more = b" ".join(y for y in spaces.split(b" ") if y.split(b"=")[0] not in had)
                     keep.append(re.sub(rb"^<xdr:\w+", lambda k: k[0] + b" " + more, x, count=1))
@@ -1283,6 +1305,44 @@ def same_look(note: dict, was: dict) -> bytes:
     if was["seen"]:
         more += b"<" + p + b"Visible/>"
     return box[:end] + more + box[end:]
+
+
+def even_columns(path: Path) -> int:
+    """列の幅の定義が重なったシートを直す。道具を読み込まずに保存したブックや、作成用のコードが作ったブックのため。"""
+    files = {}
+    with zipfile.ZipFile(path) as z:
+        for n in z.namelist():
+            if not re.match(r"xl/worksheets/[^/]+\.xml$", n):
+                continue
+            with z.open(n) as f_:
+                if b"<cols" not in f_.read(200000):
+                    continue
+            data = z.read(n)
+            if not (m := re.search(rb"<cols>.*?</cols>", data, re.S)):
+                continue
+            cols = [{k.decode(): v for k, v in re.findall(rb'([\w:]+)="([^"]*)"', x)} for x in re.findall(rb"<col\s[^>]*>", m[0])]
+            spans = sorted((int(x["min"]), int(x["max"])) for x in cols)
+            if all(a[1] < b[0] for a, b in zip(spans, spans[1:])):
+                continue
+            owner: dict[int, dict] = {}
+            for x in sorted(cols, key=lambda x: int(x["min"]) - int(x["max"])):      # 広いものから置き、狭いもので上書きする
+                owner.update(dict.fromkeys(range(int(x["min"]), int(x["max"]) + 1), x))
+            out, keys, start = b"", sorted(owner), 0
+            for k in range(1, len(keys) + 1):
+                if k == len(keys) or keys[k] != keys[k - 1] + 1 or owner[keys[k]] is not owner[keys[start]]:
+                    x = {**owner[keys[start]], "min": str(keys[start]).encode(), "max": str(keys[k - 1]).encode()}
+                    out += b"<col " + b" ".join(a.encode() + b'="' + v + b'"' for a, v in x.items()) + b"/>"
+                    start = k
+            files[n] = data[:m.start()] + b"<cols>" + out + b"</cols>" + data[m.end():]
+        if not files:
+            return 0
+        tmp = path.with_name(path.name + ".tmp")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as c:
+            for i in z.infolist():
+                c.writestr(i, files.get(i.filename) or z.read(i))
+    openpyxl.load_workbook(io.BytesIO(tmp.read_bytes())).close()
+    tmp.replace(path)
+    return len(files)
 
 
 def put_back_details(old: Path, new: Path) -> bool:
@@ -1801,6 +1861,7 @@ class Project:
             if self.state["versions"]:
                 put_back_charts(self.base(), out)
                 put_back_details(self.base(), out)
+            even_columns(out)
             new = Book(out)
             if now and not old:
                 if now.fingerprint() != new.fingerprint():
@@ -2464,7 +2525,7 @@ def attached(b: Book) -> set[tuple[str, Box]]:
     """式のほかに、範囲に付いているもの: グラフ・条件付き書式・入力規則・印刷範囲。行や列を足しても、openpyxl では付いて来ない。"""
     out = {("グラフ", x) for t in chart_texts(b.path) if t.startswith("参照 ") and (x := parse_ref(t[3:], None))}
     out |= {("条件付き書式", x) for x, t in b.layout if t.startswith("条件付き書式")}
-    out |= {("結合", x) for x, t in b.layout if t.startswith("結合 ")} | {("テーブル", t[0]) for t in b.tables.values()}
+    out |= {("結合", x) for x, t in b.layout if t.startswith("結合 ")} | {("テーブル", t[0]) for t in b.tables.values()} | {("絞り込み", x) for x in b.filters}
     for k in b.rules:
         out |= {("入力規則", x) for x in b.rule_boxes(k)} | {("入力規則の候補", x) for x in b.rule_refs(k)[0]}
     for (s, k), v in b.names.items():
@@ -2512,6 +2573,9 @@ def not_followed(old: Book, new: Book, ch: dict[Cell, tuple]) -> tuple[list[tupl
             to = b
         if to != b and (kind, to) in now_:      # 移った先に、もう付いている
             continue
+        if kind == "絞り込み" and to != b and to[2::2] == b[2::2]:      # 行が続きに増えただけなら、知らせるだけにする
+            grown.append(f"{kind} {box_text(b)}")
+            continue
         if to != b and (kind != "印刷範囲" or to[3] > b[3] or to[4] > b[4]):
             moved.append(([(s, b[1], b[2])], f"行や列を足して中身が {box_text(to)} へ移ったのに、{'印刷' if kind == '印刷範囲' else kind + 'の'}範囲は {box_text(b)} のまま。直さなくてよいか"))
             continue
@@ -2522,7 +2586,7 @@ def not_followed(old: Book, new: Book, ch: dict[Cell, tuple]) -> tuple[list[tupl
         elif kind == "印刷範囲" and b[3] + 1 not in came and old.pick_some([(s, b[3], b[2], b[3], b[4])], 1) and new.pick_some([(s, b[3] + 1, b[2], b[3] + 1, b[4])], 1):
             grown.append(f"{kind} {box_text(b)}")
         right = b[4] + 1
-        if kind in ("印刷範囲", "テーブル") and right not in set(cols.values()) and not old.pick_some([(s, b[1], right, b[3], right)], 1) and old.pick_some([(s, b[1], b[4], b[3], b[4])], 1) and len(new.pick([(s, b[1], right, b[3], right)])) > 1:
+        if kind in ("印刷範囲", "テーブル", "絞り込み") and right not in set(cols.values()) and not old.pick_some([(s, b[1], right, b[3], right)], 1) and old.pick_some([(s, b[1], b[4], b[3], b[4])], 1) and len(new.pick([(s, b[1], right, b[3], right)])) > 1:
             grown.append(f"{kind} {box_text(b)}")
     return moved[:6], list(dict.fromkeys(grown))
 
@@ -2637,6 +2701,11 @@ def looks_changed(old: Book, new: Book, ch: dict[Cell, tuple]) -> list[str]:
             left = [to for k, to in lined_up(old, new, s)[1].items() if to != k and at(v, to) == at(w, to) and abs(at(v, to) - at(w, k)) >= 3]
             if left:
                 out.append(f"{s}: 列を動かしたのに、幅が元の番地に残っている（{'・'.join(get_column_letter(k) for k in sorted(left)[:5])} 列）")
+        w, v = p.get("heights") or {}, q.get("heights") or {}
+        if w and s in {c[0] for c in ch}:
+            left = {to for t in lined_up(old, new, s)[3] for r, to in t[2].items() if to != r and v.get(to, 15) == w.get(to, 15) and abs(v.get(to, 15) - w.get(r, 15)) >= 5}
+            if left:
+                out.append(f"{s}: 行を動かしたのに、高さが元の番地に残っている（{'・'.join(map(str, sorted(left)[:5]))} 行）")
         share = min(1, q.get("size", 0) / max(1, p.get("size", 0)))
         for k, n in (p.get("looks") or {}).items():
             if n >= 3 and (m := (q.get("looks") or {}).get(k, 0)) * 2 < n * share:
@@ -3193,10 +3262,19 @@ def find_office() -> str | None:
     return shutil.which("soffice") or shutil.which("libreoffice") or next((str(x) for x in usual if x.exists()), None)
 
 
+def load_cells(path: Path, **how):
+    """グラフと画像を読まずに開く（計算だけに使う写し用）。参照の切れたグラフを LibreOffice が書き出すと、openpyxl が開けなくなるため。"""
+    CELLS_ONLY.on = True
+    try:
+        return openpyxl.load_workbook(path, **how)
+    finally:
+        CELLS_ONLY.on = False
+
+
 def values(path: Path, book: Book) -> tuple[dict[Cell, object] | None, str]:
     """計算結果。Excel が保存した値があればそれを、無ければ LibreOffice で計算する。どちらも無ければ None。"""
     def read(file: Path):
-        wb = openpyxl.load_workbook(file, data_only=True)
+        wb = load_cells(file, data_only=True)
         got = {(ws.title, r, col): c.value for ws in wb.worksheets for (r, col), c in ws._cells.items() if c.value is not None}
         wb.close()
         return got
@@ -3213,7 +3291,7 @@ def values(path: Path, book: Book) -> tuple[dict[Cell, object] | None, str]:
             source = path
             if missing < len(book.formulas):      # 入っている値を LibreOffice が信じて計算を飛ばすので、値を落とした写しを渡す
                 source = Path(tmp) / path.name
-                wb = openpyxl.load_workbook(path)
+                wb = load_cells(path)
                 wb.save(source)
                 wb.close()
             subprocess.run([office, f"-env:UserInstallation={(Path(tmp) / 'lo').as_uri()}", "--headless", "--convert-to", "xlsx",
@@ -3840,6 +3918,7 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
         print("保存で落ちたスパークラインを、前のブックから戻した（場所は前のまま。行や列を動かしたなら、本人が Excel で見る）")
     if touched:
         put_back_details(p.look_base(), p.book_path)
+        even_columns(p.book_path)
     book = p.build()
     back = next((v for v in p.state["versions"] if v["n"] == p.state.get("restored") and v["kind"] != WIP), None)
     if back and all((p.root / n).exists() and digest((p.root / n).read_bytes()) == x for n, x in back["files"].items() if n != SPEC):
@@ -4436,6 +4515,12 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         warn.append(f"上下と違う式か、式の列に直接入れた数値: {some(odd_one)}")
     # 前の合格版と比べて失われたもの
     ch = changes(old, book)
+    if gone_s := {s for s in old.sheets if s not in book.sheets}:      # シート名を変えたか消したのに、グラフが前の名前のまま
+        with zipfile.ZipFile(p.book_path) as z:
+            for s, names_ in charts_of(z).items():
+                hit = sorted({x[0] for n in names_ for m in CHART_F.finditer(z.read(n)) if (x := parse_ref(html.unescape(m[2].decode("utf-8", "replace")), None)) and x[0] in gone_s})
+                if hit:
+                    ng.append(f"{s} のグラフが、もう無いシート「{'」「'.join(hit)}」を見ている。シート名を変えたなら、グラフの参照も新しい名前に直す")
     before, after = parts(p.look_base()), parts(p.book_path)
     gone_rules = [x for x in extra_rules(p.look_base()) if x not in extra_rules(p.book_path)] if after["条件付き書式"] < before["条件付き書式"] or b"x14:cfRule" in b"".join(sheets_of(p.look_base())) else []
     if gone_rules and after["条件付き書式"] >= before["条件付き書式"]:      # ほかの規則を足したので、数では分からない

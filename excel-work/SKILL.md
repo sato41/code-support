@@ -22,9 +22,9 @@ BOOK = "ブック.xlsx"      # 直すブックの名前に変える
 FIRST = False            # このブックの管理を初めて始めるときだけ True
 TOP = "/mnt/data"        # 渡したファイルが置かれる場所。違えば変える
 found = lambda name: sorted(glob.glob(f"{TOP}/**/{name}", recursive=True), key=lambda p: (p.count("/"), p))
-if not found(BOOK) or not found("excel_harness.py*"):
+if not found(glob.escape(BOOK)) or not found("excel_harness.py*"):
     sys.exit("渡したファイルが見つからない: " + ", ".join(found("*.*")[:50]))
-book = max(found(BOOK), key=os.path.getmtime)      # 同じ名前が何か所かにあれば、いちばん新しいもの
+book = max(found(glob.escape(BOOK)), key=os.path.getmtime)      # 同じ名前が何か所かにあれば、いちばん新しいもの
 os.chdir(os.path.dirname(book))
 if not FIRST and not os.path.exists("history_pack.txt"):
     sys.exit("ブックと同じ場所に history_pack.txt が無い。残る場所にあれば、一緒に渡す（無いまま続けると、前の履歴が消える）。本当に初めてなら FIRST = True にする。見つかったもの: " + ", ".join(found("history_pack.txt")))

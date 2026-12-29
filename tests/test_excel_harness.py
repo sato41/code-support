@@ -2289,6 +2289,11 @@ def test_renamed_sheet_keeps_the_known_numbers(proj, capsys):
     wb = openpyxl.load_workbook("book.xlsx")
     wb["集計"].title = "集計 2026"
     wb["まとめ"]["B1"] = "='集計 2026'!B8*1.1"
+    for c in wb["集計 2026"]._charts:
+        for x in c.series:
+            for part in (x.val and x.val.numRef, x.cat and (x.cat.numRef or x.cat.strRef), x.tx and x.tx.strRef):
+                if part:
+                    part.f = re.sub(r"^'?集計'?!", "'集計 2026'!", part.f)
     wb.save("book.xlsx")
     assert h.main(["done", "名前を変えた"]) == 0, capsys.readouterr().out
     text = Path("spec.md").read_text(encoding="utf-8")
@@ -5493,3 +5498,141 @@ def test_ratio_and_difference_columns_are_not_asked(tmp_path, monkeypatch, capsy
     assert h.main(["done", "平均の列を足した"]) == 0, capsys.readouterr().out
     write_book({**now, "表!E1": "前月差", **{f"表!E{r}": f"=C{r}-C{r - 1}" for r in range(3, 8)}})
     assert h.main(["done", "前月差の列を足した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_column_widths_do_not_overlap_after_code(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    grouped_columns("book.xlsx")
+    set_app("book.xlsx", "Microsoft Excel")
+    assert h.main(["brief", "x"]) == 0 and h.main(["code"]) == 0, capsys.readouterr().out
+    part = next(x for x in Path(".").glob("作成_*.py.txt") if "ws.column_dimensions['B']" in x.read_text(encoding="utf-8") or 'ws.column_dimensions["B"]' in x.read_text(encoding="utf-8"))
+    text = part.read_text(encoding="utf-8")
+    line = next(x for x in text.splitlines()[::-1] if "ws.column_dimensions" in x)
+    part.write_text(text.replace(line, line + "\n" + line[:len(line) - len(line.lstrip())] + "ws.column_dimensions['D'].width = 15"), encoding="utf-8")
+    capsys.readouterr()
+    assert h.main(["done", "幅を直した"]) == 0, capsys.readouterr().out
+    got = column_map("book.xlsx")
+    assert got[4][0] == 15 and got[2][0] == got[3][0] == got[5][0] == 20 and got[6][1] and got[7][1]
+
+
+@needs_office
+def test_overlap_saved_without_the_tool_is_fixed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    grouped_columns("book.xlsx")
+    assert h.main(["brief", "x"]) == 0
+    repack("book.xlsx", lambda f: f.update({"xl/worksheets/sheet1.xml": f["xl/worksheets/sheet1.xml"].replace(b"</cols>", b'<col min="4" max="4" width="15" customWidth="1"/></cols>')}))
+    assert h.main(["done", "幅を直した"]) == 0, capsys.readouterr().out
+    assert column_map("book.xlsx")[4][0] == 15 and column_map("book.xlsx")[5][0] == 20
+
+
+@needs_office
+def test_row_heights_stay_automatic_and_left_ones_are_noticed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    items = [(f"品{k}", k, 10) for k in range(1, 8)]
+
+    def make_(rows, tall):
+        write_book(bill(rows))
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["明細"].row_dimensions[tall].height = 60
+        wb.save("book.xlsx")
+    make_(items, 6)
+    repack("book.xlsx", lambda f: f.update({"xl/worksheets/sheet1.xml": re.sub(rb'<row r="3"', b'<row r="3" ht="37.5"', f["xl/worksheets/sheet1.xml"])}))      # Excel が自動で広げた行
+    set_app("book.xlsx", "Microsoft Excel")
+    assert h.main(["brief", "x"]) == 0
+    for k in (1, 2):
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["明細"]["C2"] = 10 + k
+        wb.save("book.xlsx")
+        assert h.main(["done", f"{k}"]) == 0
+        rows = {int(re.search(r'\br="(\d+)"', x)[1]): x for x in re.findall(r"<row [^>]*>", read_part("book.xlsx", "xl/worksheets/sheet1.xml"))}
+        assert 'ht="37.5"' in rows[3] and 'customHeight="1"' not in rows[3] and 'customHeight="1"' in rows[6], rows
+    make_([items[0], ("新", 1, 1), *items[1:]], 6)
+    capsys.readouterr()
+    h.main(["done", "1行足した"])
+    assert "高さが元の番地に残っている（" in (out := capsys.readouterr().out), out
+    assert h.main(["restore", "1"]) == 0
+    make_([items[0], ("新", 1, 1), *items[1:]], 7)
+    capsys.readouterr()
+    h.main(["done", "1行足した"])
+    assert "7" not in "".join(re.findall(r"高さが[^）]*", capsys.readouterr().out))
+
+
+@needs_office
+def test_filter_range_left_behind_is_noticed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def make_(cols, ref):
+        write_book({f"表!{c}{r}": v for c, (head, f_) in zip("ABCDE", cols) for r, v in enumerate([head, *(f_(k) for k in range(1, 7))], 1)})
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["表"].auto_filter.ref = ref
+        wb.save("book.xlsx")
+    cols = [("名", lambda k: f"n{k}"), ("区", lambda k: f"{k}区"), ("数", lambda k: k * 9), ("備考", lambda k: f"b{k}")]
+    make_(cols, "A1:D7")
+    assert h.main(["brief", "x"]) == 0
+    more = [*cols[:2], ("印", lambda k: f"m{k}"), *cols[2:]]
+    make_(more, "A1:D7")
+    capsys.readouterr()
+    code = h.main(["done", "列を足した"])
+    assert "絞り込み" in (out := capsys.readouterr().out) and "表!A1:D7" in out, out
+    make_(more, "A1:E7")
+    capsys.readouterr()
+    assert h.main(["done", "列を足した"]) == 0 and "絞り込み" not in capsys.readouterr().out, code
+
+
+@needs_office
+def test_chart_with_a_broken_reference_does_not_stop_the_tool(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    c = BarChart()
+    c.add_data(Reference(wb["明細"], range_string="明細!C1:C4"), titles_from_data=True)
+    c.set_categories(Reference(wb["明細"], range_string="明細!A2:A4"))
+    c.series[0].val.numRef.f = "明細!#REF!"
+    wb["明細"].add_chart(c, "H2")
+    wb.save("book.xlsx")
+    assert h.main(["brief", "x"]) == 0, capsys.readouterr()
+    for k in (11, 12):
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["明細"]["C2"] = k
+        wb.save("book.xlsx")
+        assert h.main(["done", f"{k}"]) == 0, capsys.readouterr()
+    assert h.parts(Path("book.xlsx"))["グラフ"] == 1
+
+
+@needs_office
+def test_chart_left_on_the_old_sheet_name_is_stopped(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def make_(name, ref):
+        write_book({f"{name}!A1": "月", f"{name}!B1": "数", **{f"{name}!A{r}": f"{r}月" for r in range(2, 6)}, **{f"{name}!B{r}": r for r in range(2, 6)}, "集計!A1": "計", "集計!B1": f"=SUM({name}!B2:B5)"})
+        wb = openpyxl.load_workbook("book.xlsx")
+        c = BarChart()
+        c.add_data(Reference(wb[name], range_string=f"{ref}!B1:B5"), titles_from_data=True)
+        wb["集計"].add_chart(c, "D2")
+        wb.save("book.xlsx")
+    make_("明細", "明細")
+    assert h.main(["brief", "x"]) == 0
+    make_("四月", "明細")
+    capsys.readouterr()
+    assert h.main(["done", "名前を変えた"]) == 1 and "集計 のグラフが、もう無いシート「明細」を見ている" in (out := capsys.readouterr().out), out
+    make_("四月", "四月")
+    assert h.main(["done", "名前を変えた"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_filter_not_extended_over_new_rows_is_only_told(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def make_(items, last):
+        write_book({"表!A1": "品", "表!B1": "数", **{f"表!A{r}": n for r, n in enumerate(items, 2)}, **{f"表!B{r}": r for r in range(2, len(items) + 2)}})
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["表"].auto_filter.ref = f"A1:B{last}"
+        wb.save("book.xlsx")
+    make_("abcde", 6)
+    assert h.main(["brief", "x"]) == 0
+    make_("abcdefg", 6)
+    capsys.readouterr()
+    assert h.main(["done", "足した"]) == 0 and "届いていない: 絞り込み 表!A1:B6" in (out := capsys.readouterr().out), out
