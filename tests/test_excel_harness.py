@@ -4815,3 +4815,235 @@ def test_judgement_column_needs_no_total(tmp_path, monkeypatch, capsys, formula)
     assert h.main(["brief", "x"]) == 0
     write_book({**cells, "表!D1": "判定", **{f"表!D{r}": formula.format(r=r) for r in (2, 3, 4)}})
     assert h.main(["done", "判定の列を足した"]) == 0, capsys.readouterr().out
+
+
+def repack(path, change):
+    """ブックの中の部品を直接書き換える。"""
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    change(files)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, x in files.items():
+            z.writestr(n, x)
+
+
+def read_part(path, start):
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        return z.read(next(n for n in z.namelist() if n.startswith(start))).decode()
+
+
+@needs_office
+def test_notes_keep_their_look(tmp_path, monkeypatch, capsys):
+    from openpyxl.comments import Comment
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["A2"].comment = Comment("長い & 大事なメモ", "x")
+    wb["明細"]["B3"].comment = Comment("小さいメモ", "x")
+    wb.save("book.xlsx")
+
+    def excel(files):      # Excel が書く形の、広げて常に出してあるメモ
+        shape = lambda row, col, look, seen, id_: (f"<v:shape id=\"_x0000_s{id_}\" type=\"#_x0000_t202\" style='position:absolute;\n  margin-left:100pt;margin-top:20pt;{look};z-index:1'\n fillcolor=\"#ccffcc [42]\" o:insetmode=\"auto\">"
+            f"<v:textbox style='mso-direction-alt:auto'><div style='text-align:left'></div></v:textbox><x:ClientData ObjectType=\"Note\"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>\n    {col + 1}, 15, {row}, 10, {col + 5}, 15, {row + 9}, 4</x:Anchor>"
+            f"<x:AutoFill>False</x:AutoFill><x:Row>{row}</x:Row><x:Column>{col}</x:Column>{'<x:Visible/>' if seen else ''}</x:ClientData></v:shape>")
+        files["xl/drawings/commentsDrawing1.vml"] = ('<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shapetype id="_x0000_t202"/>'
+            + shape(1, 0, "width:300pt;height:180.5pt", True, 1) + shape(2, 1, "width:108pt;height:59.25pt;visibility:hidden", False, 2) + "</xml>").encode()
+        n = next(k for k in files if k.startswith("xl/comments/"))
+        files[n] = files[n].replace("<text><t>長い &amp; 大事なメモ</t></text>".encode(), '<text><r><rPr><b/><sz val="9"/></rPr><t>長い &amp; </t></r><r><rPr><sz val="9"/></rPr><t>大事なメモ</t></r></text>'.encode())
+    repack("book.xlsx", excel)
+    set_app("book.xlsx", "Microsoft Excel")
+    assert h.main(["brief", "x"]) == 0
+    for k in (11, 12):      # 続けて直しても残る
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["明細"]["C2"] = k
+        wb.save("book.xlsx")
+        capsys.readouterr()
+        assert h.main(["done", f"{k} にした"]) == 0, capsys.readouterr().out
+        assert "戻せなかった" not in capsys.readouterr().err
+        box, text = read_part("book.xlsx", "xl/drawings/commentsDrawing"), read_part("book.xlsx", "xl/comments/")
+        assert "width:300pt;height:180.5pt" in box and "visibility:visible" in box and box.count("Visible") == 1 and "1, 15, 1, 10, 5, 15, 10, 4" in box and box.count("#ccffcc") == 2, box
+        assert "<b/>" in text and "<t>大事なメモ</t>" in text and "<t>小さいメモ</t>" in text, text
+    wb = openpyxl.load_workbook("book.xlsx")      # メモを1行下のセルへ移す
+    wb["明細"]["A2"].comment, wb["明細"]["A3"].comment = None, Comment("長い & 大事なメモ", "x")
+    wb.save("book.xlsx")
+    assert h.main(["done", "メモを移した"]) == 0, capsys.readouterr().out
+    assert "1, 15, 2, 10, 5, 15, 11, 4" in (box := read_part("book.xlsx", "xl/drawings/commentsDrawing")) and "width:300pt" in box
+    assert {c.coordinate: c.comment.text for r in openpyxl.load_workbook("book.xlsx")["明細"] for c in r if c.comment} == {"A3": "長い & 大事なメモ", "B3": "小さいメモ"}
+
+
+@needs_office
+def test_links_of_pictures_and_shapes_keep_their_target(tmp_path, monkeypatch, capsys):
+    import struct
+    import zlib
+    Image = pytest.importorskip("PIL") and __import__("openpyxl.drawing.image", fromlist=["Image"]).Image
+    monkeypatch.chdir(tmp_path)
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    Path("a.png").write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"\0\xff\0\0")) + chunk(b"IEND", b""))
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"].add_image(Image("a.png"), "J2")
+    wb.save("book.xlsx")
+    add_shapes("book.xlsx", ["目次へ"])
+    rel, kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships", b"xl/drawings/_rels/drawing1.xml.rels".decode()
+
+    def link(files):
+        x = files["xl/drawings/drawing1.xml"].decode()
+        tag = lambda id_: f'<a:hlinkClick xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{rel}" r:id="{id_}"/>'
+        x = re.sub(r'(<cNvPr [^>]*?) ?/>', lambda m: f"{m[1]}>{tag('rId8')}</cNvPr>", x, count=1)
+        x = re.sub(r'(<xdr:cNvPr [^>]*>)', lambda m: m[1] + tag("rId9"), x, count=1)
+        files["xl/drawings/drawing1.xml"] = x.encode()
+        files[kind] = files[kind].replace(b"</Relationships>", f'<Relationship Id="rId8" Type="{rel}/hyperlink" Target="https://example.com/?a=1&amp;b=2" TargetMode="External"/><Relationship Id="rId9" Type="{rel}/hyperlink" Target="#明細!A1"/></Relationships>'.encode())
+    repack("book.xlsx", link)
+    assert h.main(["brief", "x"]) == 0
+    for k in (11, 12, 13):
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["明細"]["C2"] = k
+        wb.save("book.xlsx")
+        capsys.readouterr()
+        assert h.main(["done", f"{k} にした"]) == 0, capsys.readouterr().out
+        x, r = read_part("book.xlsx", "xl/drawings/drawing1.xml"), read_part("book.xlsx", kind)
+        to = dict(re.findall(r'Id="(link\d+)"[^>]*Target="([^"]*)"', r))
+        assert sorted(to.values()) == ["#明細!A1", "https://example.com/?a=1&amp;b=2"] and sorted(re.findall(r'hlinkClick[^>]*r:id="([^"]*)"', x)) == sorted(to), (x, r)
+
+
+@needs_office
+def test_threaded_comments_and_smartart_are_asked_about(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    repack("book.xlsx", lambda f: f.update({"xl/threadedComments/threadedComment1.xml": b"<x/>", "xl/diagrams/data1.xml": b"<x/>"}))
+    set_app("book.xlsx", "Microsoft Excel")
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["C2"] = 11
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "直した"]) == 1
+    out = capsys.readouterr().out
+    assert "会話型のコメント 1→0（返信のつながりは、ここでは残せない" in out and "SmartArt 1→0（" in out, out
+    assert h.main(["done", "直した", "--removed-ok", "無くなってよい"]) == 0
+
+
+@needs_office
+def test_every_note_can_be_read_after_saving(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cols = "BCDEF"
+    base = {"表!A1": "名", **{f"表!{c}1": f"欄{c}" for c in cols}, **{f"表!A{r}": f"n{r}" for r in range(2, 42)}, **{f"表!{c}{r}": f"{c}社{r}" for c in cols for r in range(2, 42)}}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0
+    now = {**base, **{f"表!{c}{r}": f"{c}会社{r}" for c in cols for r in range(2, 42)}}
+    for c in cols:      # どの列にも、大勢と違う変わり方が4種類
+        now |= {f"表!{c}5": "×", f"表!{c}6": f"{c}社6様", f"表!{c}7": f"新{c}社7", f"表!{c}8": 8}
+    write_book(now)
+    capsys.readouterr()
+    assert h.main(["done", "そろえた"]) == 0
+    out = capsys.readouterr().out
+    name = re.search(r"全文は (\S+results\.txt)", out)[1]
+    text = Path(name).read_text(encoding="utf-8")
+    assert all(f"表!{c}{r}「" in text for c in cols for r in (5, 6, 7, 8)), text
+    assert "check で" not in out
+
+
+def spend(values, total=None, at=None):
+    n = len(values) + 2
+    return {"経費!A1": "日", "経費!B1": "科目", "経費!C1": "数量", **{f"経費!A{r}": f"4月{r}日" for r in range(2, n)}, **{f"経費!B{r}": ["交通", "通信", "食費"][r % 3] for r in range(2, n)}, **{f"経費!C{r}": v for r, v in enumerate(values, 2)},
+            f"経費!A{at or n}": "計", f"経費!C{at or n}": total or f"=SUM(C2:C{n - 1})"}
+
+
+SPENT = [1200, 540, 3300, 800, 1500, 960, 2100, 430, 700, 1250]
+
+
+@needs_office
+@pytest.mark.parametrize("known", [True, False])
+@pytest.mark.parametrize("more", [1, 3])
+def test_total_slid_past_the_first_rows_is_asked(tmp_path, monkeypatch, capsys, more, known):
+    monkeypatch.chdir(tmp_path)
+    write_book(spend(SPENT))
+    assert h.main(["brief", "x"]) == 0 and (not known or h.main(["ok", "経費!C12"]) == 0)
+    now = SPENT + [880] * more
+    write_book(spend(now, f"=SUM(C{2 + more}:C{11 + more})"))
+    capsys.readouterr()
+    assert h.main(["done", "足した"]) == 1
+    assert f"経費!C2:C11 から 経費!C{2 + more}:C{11 + more} にずれて、前から入っていた 経費!C2" in (out := capsys.readouterr().out) and "「1200」が外れた" in out, out
+    write_book(spend(now))
+    assert h.main(["done", "足した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_total_slid_sideways_is_asked(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def wide(months, first):
+        last = openpyxl.utils.get_column_letter(len(months) + 1)
+        total = openpyxl.utils.get_column_letter(len(months) + 2)
+        return {"表!A1": "科目", f"表!{total}1": "計", **{f"表!{openpyxl.utils.get_column_letter(k)}1": f"{m}月" for k, m in enumerate(months, 2)},
+                **{f"表!A{r}": n for r, n in enumerate(["家", "電気", "通信"], 2)}, **{f"表!{openpyxl.utils.get_column_letter(k)}{r}": r * 1000 + m * 10 for k, m in enumerate(months, 2) for r in (2, 3, 4)},
+                **{f"表!{total}{r}": f"=SUM({first}{r}:{last}{r})" for r in (2, 3, 4)}}
+    write_book(wide(range(4, 10), "B"))
+    assert h.main(["brief", "x"]) == 0
+    write_book(wide(range(4, 11), "C"))
+    capsys.readouterr()
+    assert h.main(["done", "10月を足した"]) == 1 and "表!I2、表!I3、表!I4" in (out := capsys.readouterr().out) and out.count("前から入っていた 表!B2") == 1 and asked_cells(out) == ["表!I2"], out
+    write_book(wide(range(4, 11), "B"))
+    assert h.main(["done", "10月を足した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_total_sorted_away_from_its_rows_is_asked(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    people = [("鈴木", 90), ("青木", 82), ("田中", 77), ("伊藤", 95), ("山本", 68)]
+
+    def make_(rows):
+        write_book({"表!A1": "名", "表!B1": "点", **{f"表!A{r}": n for r, (n, _) in enumerate(rows, 2)}, **{f"表!B{r}": v if v != "計" else f"=SUM(B{r - 5}:B{r - 1})" if r >= 7 else f"=SUM(B{r + 1}:B{r + 5})" for r, (_, v) in enumerate(rows, 2)}})
+    make_([*people, ("合計", "計")])
+    assert h.main(["brief", "x"]) == 0
+    write_book({"表!A1": "名", "表!B1": "点", **{f"表!A{r}": n for r, (n, _) in enumerate([*people, ("予備", 0), ("予備2", 0)], 2)}, **{f"表!B{r}": v for r, (_, v) in enumerate([*people, ("予備", 0), ("予備2", 0)], 2)}, "表!A9": "合計", "表!B9": "=SUM(B4:B8)"})
+    capsys.readouterr()
+    assert h.main(["done", "予備を足した"]) == 1 and "前から入っていた 表!B2" in (out := capsys.readouterr().out), out
+
+
+@needs_office
+def test_rows_moved_with_the_total_and_rolling_window_are_not_asked(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    base = {**spend(SPENT), "経費!A14": "直近3件", "経費!C14": "=SUM(C9:C11)"}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0
+    now = {**spend(SPENT + [880]), "経費!A15": "直近3件", "経費!C15": "=SUM(C10:C12)"}      # 直近は、わざとずらす
+    write_book(now)
+    capsys.readouterr()
+    assert h.main(["done", "足した"]) == 0, capsys.readouterr().out
+    shift = {(k if int(re.search(r"\d+$", k)[0]) < 1 else re.sub(r"\d+$", lambda m: str(int(m[0]) + 2), k)): (re.sub(r"(C)(\d+)", lambda m: f"C{int(m[2]) + 2}", v) if isinstance(v, str) and v.startswith("=") else v) for k, v in now.items()}
+    write_book({**shift, "経費!A1": "4月の経費"})      # 表ごと2行下へ
+    assert h.main(["done", "題を足した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_copied_sheet_with_an_empty_first_cell_is_not_asked(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    month = lambda s: {f"{s}!A1": "月", f"{s}!B1": "数", f"{s}!C1": "前月差", **{f"{s}!A{r}": f"{r}月" for r in range(2, 8)}, **{f"{s}!B{r}": r * 7 for r in range(2, 8)}, **{f"{s}!C{r}": f"=B{r}-B{r - 1}" for r in range(3, 8)}}
+    write_book(month("月別"))
+    assert h.main(["brief", "x"]) == 0
+    write_book({**month("月別"), **month("控え")})
+    assert h.main(["done", "写した"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_totals_side_by_side_are_not_mixed_up_when_columns_are_added(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def stock(gap):      # 品目の表。gap: 発注点の前に足した列の数
+        c = dict(zip("PDEFGH", "CDEFGH" if not gap else "DEFGHI"))
+        out = {"表!A1": "番号", "表!B1": "品", f"表!{c['P']}1": "発注点", f"表!{c['D']}1": "初期", f"表!{c['E']}1": "入庫", f"表!{c['F']}1": "出庫", f"表!{c['G']}1": "在庫", f"表!{c['H']}1": "判定", "表!A7": "計",
+               **{f"表!{c[k]}7": f"=SUM({c[k]}2:{c[k]}6)" for k in "DEFG"}, f"表!{c['H']}7": f'=COUNTIF({c["H"]}2:{c["H"]}6,"発注")'}
+        for r in range(2, 7):
+            out |= {f"表!A{r}": f"T-{r}", f"表!B{r}": f"品{r}", f"表!{c['P']}{r}": 30 + r, f"表!{c['D']}{r}": r * 100, f"表!{c['E']}{r}": f"=SUMIF(動き!A2:A9,A{r},動き!B2:B9)", f"表!{c['F']}{r}": f"=SUMIF(動き!A2:A9,A{r},動き!C2:C9)",
+                    f"表!{c['G']}{r}": f"={c['D']}{r}+{c['E']}{r}-{c['F']}{r}", f"表!{c['H']}{r}": f'=IF({c["G"]}{r}<{c["P"]}{r},"発注","")'}
+        if gap:
+            out |= {"表!C1": "棚", **{f"表!C{r}": f"棚{r}" for r in range(2, 7)}}
+        return out | {"動き!A1": "番号", "動き!B1": "入", "動き!C1": "出", **{f"動き!A{r}": f"T-{r % 5 + 2}" for r in range(2, 10)}, **{f"動き!B{r}": r for r in range(2, 10)}, **{f"動き!C{r}": r % 3 for r in range(2, 10)}}
+    write_book(stock(0))
+    assert h.main(["brief", "x"]) == 0
+    write_book(stock(1))
+    capsys.readouterr()
+    assert h.main(["done", "棚の列を足した"]) == 0, capsys.readouterr().out

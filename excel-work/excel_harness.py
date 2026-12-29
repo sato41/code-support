@@ -24,7 +24,7 @@ git は要らない。1つのフォルダで1つのブックを扱い、その�
   python excel_harness.py log ／ diff [版] [版] ／ restore 版
 
 終了コード: 0＝合格、1＝NG がある、2＝未検証が残る（合格ではない）
-Excel に書き込むのは --py の作り直しと restore だけ。そのとき今のファイルは history_replaced_日時_名前 に控えを残す。
+Excel を書き換えるのは --py の作り直しと restore（今のファイルは history_replaced_日時_名前 に控えを残す）と、done・fix（openpyxl の保存で落ちた部品を戻す）だけ。
 """
 from __future__ import annotations
 
@@ -964,11 +964,15 @@ def groups(cells, key=lambda c: None) -> list[tuple[Box, list[Cell]]]:
     return [(tuple(b), m) for b, m in out]
 
 
+CANNOT_KEEP = {"会話型のコメント": "（返信のつながりは、ここでは残せない。文字は普通のメモとして残る。それでよいかを本人に聞く。困るなら、このブックは本人が Excel で直す）",
+               "SmartArt": "（組織図などの SmartArt は、ここでは残せない。無くなってよいかを本人に聞く。困るなら、このブックは本人が Excel で直す）"}
+
+
 def parts(path: Path) -> collections.Counter:
     """openpyxl などで保存し直すと黙って落ちやすい部品の数。"""
     kinds = {"グラフ": r"xl/charts/chart\d+\.xml", "画像": r"xl/media/.+", "ピボット": r"xl/pivotTables/.+\.xml",
              "マクロ": r"xl/vbaProject\.bin", "スライサー": r"xl/slicers/.+\.xml", "表": r"xl/tables/.+\.xml",
-             "コメント": r"xl/(comments|threadedComments).*\.xml", "フォーム部品": r"xl/ctrlProps/.+", "外部接続": r"xl/connections\.xml", "新しい形のグラフ（ウォーターフォールなど）": r"xl/charts/chartEx\d+\.xml", "セルの中のチェックボックスなど": r"xl/featurePropertyBag/.+"}
+             "コメント": r"xl/comments.*\.xml", "会話型のコメント": r"xl/threadedComments/.*\.xml", "SmartArt": r"xl/diagrams/data\d+\.xml", "フォーム部品": r"xl/ctrlProps/.+", "外部接続": r"xl/connections\.xml", "新しい形のグラフ（ウォーターフォールなど）": r"xl/charts/chartEx\d+\.xml", "セルの中のチェックボックスなど": r"xl/featurePropertyBag/.+"}
     tags = {"入力規則": rb"<(?:x14:)?dataValidation[ >]", "条件付き書式": rb"<(?:x14:)?cfRule[ >]", "シート保護": rb"<sheetProtection[ >]",
             "図形": rb"<xdr:(?:sp|cxnSp|grpSp)[ >]", "スパークライン": rb"<x14:sparkline>"}
     out: collections.Counter = collections.Counter()
@@ -1013,13 +1017,20 @@ R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 AFTER_DRAWING = re.compile(rb"<(?:\w+:)?(?:legacyDrawing|legacyDrawingHF|picture|oleObjects|controls|webPublishItems|tableParts|extLst)\b|</(?:\w+:)?worksheet>")
 
 
+def rels_name(part: str) -> str:
+    return f"{posixpath.dirname(part)}/_rels/{posixpath.basename(part)}.rels"
+
+
+def rels_of(z: zipfile.ZipFile, part: str) -> dict[str, tuple[str, str]]:
+    """部品がつながっている先。番号 → (種類, 部品)。"""
+    if rels_name(part) not in z.namelist():
+        return {}
+    return {r.get("Id"): (r.get("Type", ""), posixpath.normpath(posixpath.join("/" + posixpath.dirname(part), r.get("Target", ""))).lstrip("/")) for r in ET.fromstring(z.read(rels_name(part)))}
+
+
 def drawings(z: zipfile.ZipFile) -> dict[str, tuple[str, str | None]]:
     """シート名 → (シートの部品, 図の部品)。"""
-    def rels(part: str) -> dict[str, tuple[str, str]]:
-        name = f"{posixpath.dirname(part)}/_rels/{posixpath.basename(part)}.rels"
-        if name not in z.namelist():
-            return {}
-        return {r.get("Id"): (r.get("Type", ""), posixpath.normpath(posixpath.join("/" + posixpath.dirname(part), r.get("Target", ""))).lstrip("/")) for r in ET.fromstring(z.read(name))}
+    rels = functools.partial(rels_of, z)
     book, out = rels("xl/workbook.xml"), {}
     for x in ET.fromstring(z.read("xl/workbook.xml")).iter():
         if x.tag.endswith("}sheet") and (part := book.get(x.get(f"{{{R_NS}}}id"), ("", ""))[1]) in z.namelist():
@@ -1113,8 +1124,8 @@ def put_back_shapes(old: Path, new: Path, words: str = "") -> list[str]:
             data = re.sub(rb"<mc:AlternateContent\b.*?</mc:AlternateContent>", lambda m: b"" if ANCHOR.search(m[0]) else m[0], data, flags=re.S)      # ボタンやチェックボックスは、ほかの部品も要るので戻せない
             keep = []
             for m in ANCHOR.finditer(data):
-                x = re.sub(rb"<a:hlinkClick\b[^>]*/>", b"", m[0])
-                if SHAPE.search(x) and not re.search(rb"\br:(?:id|embed|link)=|compatExt", x) and not gone_all and f"「{shape_text(x)}」" not in words:      # 画像を含む図形は、画像の部品も要るので戻せない
+                x = m[0]
+                if SHAPE.search(x) and not re.search(rb"\br:(?:id|embed|link)=|compatExt", HLINK.sub(b"", x)) and not gone_all and f"「{shape_text(x)}」" not in words:      # 画像を含む図形は、画像の部品も要るので戻せない
                     had = set(re.findall(rb"xmlns:\w+(?==)", x[:x.find(b">")]))
                     more = b" ".join(y for y in spaces.split(b" ") if y.split(b"=")[0] not in had)
                     keep.append(re.sub(rb"^<xdr:\w+", lambda k: k[0] + b" " + more, x, count=1))
@@ -1158,6 +1169,113 @@ def put_back_shapes(old: Path, new: Path, words: str = "") -> list[str]:
         return []
     tmp.replace(new)
     return count
+
+
+HLINK = re.compile(rb"<a:hlink(?:Click|Hover)\b[^>]*?(?:/>|>.*?</a:hlink(?:Click|Hover)>)", re.S)
+NOTE = re.compile(rb'<comment\b[^>]*?\bref="([A-Z]+\d+)"[^>]*>.*?(<text\b.*?</text>|<text\s*/>).*?</comment>', re.S)
+NOTE_BOX = re.compile(rb"<((?:\w+:)?)shape\s[^>]*>.*?</\1shape>", re.S)
+
+
+def notes_of(z: zipfile.ZipFile, part: str) -> dict[str, dict]:
+    """シートのメモ。番地 → 文字と、箱（大きさ・いつも表示するか・色）。"""
+    out: dict[str, dict] = {}
+    to = [(k, t) for k, t in rels_of(z, part).values() if t in z.namelist()]
+    for k, t in to:
+        for m in NOTE.finditer(z.read(t)) if k.endswith("/comments") else ():
+            out[m[1].decode()] = {"part": t, "raw": m[2], "text": html.unescape(b"".join(re.findall(rb"<t\b[^>]*>([^<]*)</t>", re.sub(rb"<rPh\b.*?</rPh>", b"", m[2], flags=re.S))).decode("utf-8", "replace")).replace("\r", "").strip()}
+    for k, t in to:
+        for m in NOTE_BOX.finditer(z.read(t)) if k.endswith("/vmlDrawing") else ():
+            box = m[0]
+            row, col = (re.search(rb"<(?:\w+:)?" + x + rb">\s*(\d+)", box) for x in (b"Row", b"Column"))
+            if not row or not col or (ref := f"{get_column_letter(int(col[1]) + 1)}{int(row[1]) + 1}") not in out:
+                continue
+            head = box[:box.find(b">")]
+            size = [re.search(rb"[;'\"\s]" + x + rb":\s*([\d.]+(?:pt|px|in|cm|mm))", head) for x in (b"width", b"height")]
+            place_, color = re.search(rb"<(?:\w+:)?Anchor>([^<]*)<", box), re.search(rb"\bfillcolor=[\"']([^\"'<>]*)", head)
+            out[ref] |= {"box": box, "vml": t, "at": (int(row[1]), int(col[1])), "size": [x[1] for x in size] if all(size) else None, "seen": bool(re.search(rb"<(?:\w+:)?Visible\s*/?>", box)),
+                         "anchor": [int(x) for x in place_[1].split(b",")] if place_ and re.fullmatch(rb"\s*\d+\s*(?:,\s*\d+\s*){7}", place_[1]) else None, "color": color[1] if color else None}
+    return out
+
+
+def same_look(note: dict, was: dict) -> bytes:
+    """openpyxl が既定の大きさ・非表示で書いたメモの箱に、前の見た目を付ける。"""
+    box, size = note["box"], was["size"] or [b"144px", b"79px"]
+    box = re.sub(rb"width:144px;\s*height:79px", b"width:" + size[0] + b";height:" + size[1], box, count=1)
+    if was["color"]:
+        box = re.sub(rb'fillcolor="[^"]*"', b'fillcolor="' + was["color"] + b'"', box, count=1)
+    if was["seen"]:
+        box = box.replace(b"visibility:hidden", b"visibility:visible", 1)
+    more, (p, end) = b"", (lambda m: (m[1], m.start()))(re.search(rb"</((?:\w+:)?)ClientData>", box))
+    if was["anchor"]:
+        a, dr, dc = list(was["anchor"]), note["at"][0] - was["at"][0], note["at"][1] - was["at"][1]
+        for k, d in ((0, dc), (4, dc), (2, dr), (6, dr)):
+            a[k] = max(0, a[k] + d)
+        more += b"<" + p + b"Anchor>" + ", ".join(map(str, a)).encode() + b"</" + p + b"Anchor>"
+    if was["seen"]:
+        more += b"<" + p + b"Visible/>"
+    return box[:end] + more + box[end:]
+
+
+def put_back_details(old: Path, new: Path) -> bool:
+    """openpyxl で保存すると、メモの箱の大きさ・表示・文字の書式が既定に戻り、画像や図形のリンクが行き先を失う。前のブックから戻す。"""
+    if not by_openpyxl(new):
+        return False
+    files: dict[str, bytes] = {}
+    with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
+        was, now = drawings(a), drawings(b)
+        back = renamed_sheets(Book(old), Book(new)) if any(x not in was for x in now) else {}
+        for sheet, (part, pic) in now.items():
+            src, src_pic = was.get(back.get(sheet, sheet), (None, None))
+            mine, left = notes_of(b, part), notes_of(a, src) if src else {}
+            pairs = [(r, r) for r, x in mine.items() if r in left and left[r]["text"] == x["text"]]
+            for r, x in mine.items():
+                if r not in {q for q, _ in pairs} and (hit := next((k for k, y in left.items() if y["text"] == x["text"] and k not in {q for _, q in pairs}), None)):
+                    pairs.append((r, hit))      # 行や列ごと動いたメモ
+            pairs += [(r, r) for r in mine if r in left and r not in {q for q, _ in pairs} and r not in {q for _, q in pairs}]      # 文字だけ直したメモ
+            for r, k in pairs:
+                x, y = mine[r], left[k]
+                if x["text"] == y["text"] and b"<r>" in y["raw"] and b"<r>" not in x["raw"]:
+                    data = files.get(x["part"], b.read(x["part"]))
+                    files[x["part"]] = NOTE.sub(lambda m: m[0].replace(m[2], y["raw"], 1) if m[1].decode() == r else m[0], data)
+                if "box" in x and "box" in y and not x["anchor"] and re.search(rb"width:144px;\s*height:79px", x["box"]) and (y["anchor"] or y["seen"] or y["size"] not in (None, [b"144px", b"79px"])):
+                    files[x["vml"]] = files.get(x["vml"], b.read(x["vml"])).replace(x["box"], same_look(x, y), 1)
+            if pic and HLINK.search(data := b.read(pic)):
+                have, lines = rels_of(b, pic), []
+                source = {r.get("Id"): r for r in ET.fromstring(a.read(rels_name(src_pic)))} if src_pic and rels_name(src_pic) in a.namelist() else {}
+
+                def link(m: re.Match) -> bytes:
+                    id_ = re.search(rb'\br:id="([^"]*)"', m[0])
+                    if not id_ or have.get(id_[1].decode(), ("",))[0].endswith("/hyperlink"):
+                        return m[0]
+                    if (to := source.get(id_[1].decode())) is None or not to.get("Type", "").endswith("/hyperlink"):      # 行き先の無いリンクが残ると、Excel が開くときに修復を求める
+                        return b""
+                    name = next(f"link{k}" for k in range(1, 9999) if f"link{k}" not in have)
+                    have[name] = ("/hyperlink", "")
+                    mode = ' TargetMode="External"' if to.get("TargetMode") == "External" else ""
+                    lines.append(f'<Relationship Id="{name}" Type="{R_NS}/hyperlink" Target="{html.escape(to.get("Target", ""))}"{mode}/>'.encode())
+                    return m[0].replace(id_[0], b'r:id="' + name.encode() + b'"')
+                if (to := HLINK.sub(link, data)) != data or lines:      # 番号が前と同じでも、行き先は書き足す
+                    files[pic] = to
+                    rel = b.read(rels_name(pic)) if rels_name(pic) in b.namelist() else b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>'
+                    files[rels_name(pic)] = rel.replace(b"</Relationships>", b"".join(lines) + b"</Relationships>")
+        if not files:
+            return False
+        tmp = new.with_name(new.name + ".tmp")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as c:
+            for i in b.infolist():
+                c.writestr(i, files.get(i.filename) or b.read(i))
+            for k in files.keys() - set(b.namelist()):
+                c.writestr(k, files[k])
+    try:
+        for x in files.values():
+            ET.fromstring(x)
+        openpyxl.load_workbook(io.BytesIO(tmp.read_bytes())).close()
+    except Exception as e:
+        tmp.unlink()
+        print(f"注意: メモの見た目か、画像・図形のリンクを戻せなかった（{type(e).__name__}: {short(e, 80)}）", file=sys.stderr)
+        return False
+    tmp.replace(new)
+    return True
 
 
 C_NS = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
@@ -1613,6 +1731,7 @@ class Project:
                 raise Stop(f"{self.source.name} が動かない（出力先を1つ目の引数に取る形にする）:\n" + (r.stdout + r.stderr)[-1500:])
             if self.state["versions"]:
                 put_back_charts(self.base(), out)
+                put_back_details(self.base(), out)
             new = Book(out)
             if now and not old:
                 if now.fingerprint() != new.fingerprint():
@@ -1923,6 +2042,49 @@ def cut_off(old: Book, new: Book, ch: dict[Cell, tuple], shift: dict[str, tuple[
                     if edge and (edge[-1] + k > r2 or edge[0] + k < r1):
                         out.append(c)
                         break
+    return out
+
+
+def slid_off(old: Book, new: Book, gone: dict[Cell, Cell]) -> list[tuple[list[Cell], str]]:
+    """計などの式だけが移り、範囲も一緒にずれたので、前から入っていた明細が範囲の外に出たもの。式の形は同じなので、見ただけでは気づけない。"""
+    hit: dict[tuple, list[tuple[Cell, Box, Box]]] = collections.defaultdict(list)
+    memo: dict[tuple, Cell | None] = {}
+    number = lambda c: c in old.cells and is_number(old.cells[c]) and c not in old.formulas
+
+    def left_out(b: Box, d: Box) -> Cell | None:
+        """前の範囲 b に入っていて、今もあるのに、今の範囲 d に入っていない最初の数。"""
+        dr, dc = (b[3] > b[1], 0) if d[1] != b[1] else (0, 1)
+        if all(number((b[0], b[1] - dr * k, b[2] - dc * k)) for k in (1, 2)):      # 「直近3か月」のように、わざと途中から見ている
+            return None
+        _, cols, _, tables = lined_up(old, new, b[0])
+        if b[2] == b[4] and cols.get(b[2], b[2]) != d[2]:      # 列を足して、隣の列の計が来た。ずれたのではない
+            return None
+        for t in tables:
+            if b[1] == b[3] and t[2].get(b[1], b[1]) != d[1]:
+                continue
+            for r in range(b[1], min(b[3], b[1] + 5000) + 1):
+                if to := t[2].get(r):
+                    for k in range(max(b[2], t[0]), min(b[4], t[1]) + 1):
+                        x, y = (b[0], r, k), (b[0], to, cols.get(k, 0))
+                        if x in old.cells and is_number(old.cells[x]) and old.cells[x] == new.cells.get(y) and not inside(y, d):
+                            return y
+        return None
+    for c, d in gone.items():
+        if c not in old.formulas or d not in new.formulas or c[0] not in old.sheets:
+            continue
+        for x, y in zip(old.refs(c)[0], new.refs(d)[0]):
+            if x == y or x[1:3] == x[3:5] or x[0] != y[0] or x[0] not in old.sheets or (x[3] - x[1], x[4] - x[2]) != (y[3] - y[1], y[4] - y[2]):
+                continue
+            if (x, y) not in memo:
+                memo[x, y] = left_out(x, y)
+            if memo[x, y]:
+                hit[d[0], pattern(new.formulas[d], d[1], d[2])].append((d, x, y))
+                break
+    out = []
+    for m in list(hit.values())[:6]:      # 行ごとの計など、同じ形の式はまとめて聞く
+        cells, (d, x, y) = sorted(c for c, _, _ in m), min(m)
+        out.append((cells, f"{'、'.join(a1(c) for c in cells[:3])}{f' ほか {len(cells) - 3}' if len(cells) > 3 else ''}{label(new, d)} が見る範囲が {box_text(x)} から {box_text(y)} にずれて、"
+                           f"前から入っていた {a1(memo[x, y])}{label(new, memo[x, y])}「{short(new.cells[memo[x, y]], 20)}」が外れた。範囲を直さなくてよいか"))
     return out
 
 
@@ -2276,7 +2438,10 @@ def odd_changes(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Ce
         most = max(kinds, key=lambda x: len(kinds[x]))
         few = [(w, m) for w, m in kinds.items() if w != most and len(m) * 3 <= len(cells) and not (w == "空の所に入れた" and all(c[1] <= min(x[1] for x in cells) for c in m))]
         if len(kinds[most]) * 2 > len(cells):
-            for w, m in sorted(few, key=lambda x: ("2回" not in x[0], len(x[1])))[:3]:
+            few.sort(key=lambda x: ("2回" not in x[0], len(x[1])))
+            if len(few) > 3:
+                few[3:] = [(f"ほかの変わり方 {len(few) - 3} 種類", [c for _, m in few[3:] for c in m])]
+            for w, m in few:
                 what = "もとの中身を書きつぶした" if most == "空の所に入れた" and w != "消した" else f"ほとんどは{most}のに、{w}"
                 out.append(f"{what}: " + "、".join(f"{a1(c)}「{short(old.cells.get(c, '（空）'), 30)}」→「{short(new.cells.get(c, '（空）'), 30)}」" for c in m[:4]) + (f" ほか {len(m) - 4}" if len(m) > 4 else "") + "。よいかを見る")
         put = sorted(c[1] for c in kinds.get("空の所に入れた", []))
@@ -2287,7 +2452,7 @@ def odd_changes(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Ce
         beside = [r for r in beside if r < end or all((s, x, k - 1) in new.cells for x in range(end, r))]
         if beside and k > 1 and len(beside) < len(put):
             out.append(f"まとめて入れた {get_column_letter(k)} 列（{s}!{get_column_letter(k)}{top}〜{end}）に、空のままの行が {len(beside)} ある: " + "、".join(a1((s, r, k)) + label(new, (s, r, k)) for r in beside[:4]) + "。入れ忘れでないかを見る")
-    return out[:8]
+    return out
 
 
 def lost_rows(old: Book, new: Book, ch: dict[Cell, tuple]) -> list[str]:
@@ -2460,6 +2625,8 @@ def stops_short(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Ce
             while own and n > 0 and (s, n, k) not in new.cells and all(kind((s, n, q[2])) == kind(q) and kind(q) for q in own) and "文字" not in {kind(q) for q in own} and not TOTAL.search(row_name(new, (s, n, k))):
                 miss.append((s, n, k))
                 n += to
+        if miss and s not in old.sheets and any(t in old.sheets and alike(new, s, t) and (t, rows[0], k) in new.formulas and all((t, *x[1:]) not in new.cells for x in miss) for t in new.sheets):      # 写した元と同じ形
+            continue
         if miss:
             out.append(([(s, max(rows), k)], f"新しい計算の列 {box_text((s, min(rows), k, max(rows), k))}{label(new, (s, max(rows), k))} が、{'、'.join(a1(x) for x in sorted(miss)[:3])}{' ほか' if len(miss) > 3 else ''} には入っていない。表の最後まで入れなくてよいか"))
     return out[:6]
@@ -3440,6 +3607,8 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
               f"消すよう頼まれたものなら done に --removed-ok \"図形「{back_[0]}」は要らない\"（全部なら \"図形は全部要らない\"）を付ける")
     if touched and not re.search("スパークライン|グラフ", removed_ok or "") and put_back_extras(p.look_base(), p.book_path):
         print("保存で落ちたスパークラインを、前のブックから戻した（場所は前のまま。行や列を動かしたなら、本人が Excel で見る）")
+    if touched:
+        put_back_details(p.look_base(), p.book_path)
     book = p.build()
     back = next((v for v in p.state["versions"] if v["n"] == p.state.get("restored") and v["kind"] != WIP), None)
     if back and all((p.root / n).exists() and digest((p.root / n).read_bytes()) == x for n, x in back["files"].items() if n != SPEC):
@@ -3545,6 +3714,8 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
     n = p.save(message, "合格", said + rows + [f"注意: {w}" for w in warn])
     if p.vals is not None:
         p.keep_results(book, p.vals)
+    if len(warn) > 12 or any(len(w) > 220 for w in warn):
+        every += ["", "気をつけること", *warn]
     if every:
         p.at(f"{n:04d}_results.txt").write_text("\n".join(every) + "\n", encoding="utf-8")
     moved = p.moved or {}
@@ -3573,7 +3744,7 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
         print("\n■ 本人に聞く: 次の数字は合っていますか（合っていると言われたら ok " + " ".join(map(cell_name, keys)) + "）")
         print("\n".join(f"  {a1(c)}{label(book, c)} = {result_text(plain_result(p.vals[c]))}" for c in keys))
     if warn:
-        print("\n■ 気をつけること\n" + "\n".join(f"  {short(w, 220)}" for w in warn[:6]) + (f"\n  ほか {len(warn) - 6} 件（check で全部見える）" if len(warn) > 6 else ""))
+        print("\n■ 気をつけること\n" + "\n".join(f"  {short(w, 220)}" for w in warn[:12]) + (f"\n  {f'ほか {len(warn) - 12} 件。' if len(warn) > 12 else ''}全文は {p.shown}{n:04d}_results.txt" if len(warn) > 12 or any(len(w) > 220 for w in warn) else ""))
     macro_steps(p, n)
     return 0
 
@@ -3948,7 +4119,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         if gone_tests and (item is None or not any(not t.startswith("なし") for t in item.tests)):
             text = f"{id_}: 前の版にあった「確認」が無くなり、答えの分かっている値が1つも無い（{short(gone_tests[0], 60)}）"
             if removed_ok:
-                warn.append(f"{text}（わざと: {removed_ok}）")
+                warn.insert(0, f"{text}（わざと: {removed_ok}）")
             elif not all(t in p.state.get("moved_tests", []) for t in gone_tests):      # ok --from で場所を移したものは別
                 ng.append(f"{text}。戻すか、計算し直した値を書く")
     # 式
@@ -4034,7 +4205,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     gone_rules = [x for x in extra_rules(p.look_base()) if x not in extra_rules(p.book_path)] if after["条件付き書式"] < before["条件付き書式"] or b"x14:cfRule" in b"".join(sheets_of(p.look_base())) else []
     if gone_rules and after["条件付き書式"] >= before["条件付き書式"]:      # ほかの規則を足したので、数では分からない
         after["条件付き書式"] = before["条件付き書式"] - len(gone_rules)
-    lost = [f"{k} {before[k]}→{after[k]}" + (f"（{'、'.join(gone_rules[:5])}。ここでは残せない。無くなるか、見た目が変わってよいかを本人に聞く）" if k == "条件付き書式" and gone_rules else "") for k in before if after[k] < before[k]]
+    lost = [f"{k} {before[k]}→{after[k]}" + (f"（{'、'.join(gone_rules[:5])}。ここでは残せない。無くなるか、見た目が変わってよいかを本人に聞く）" if k == "条件付き書式" and gone_rules else CANNOT_KEEP.get(k, "")) for k in before if after[k] < before[k]]
     gone = moves(old, book, ch)
     if gone:
         steps = collections.Counter((c[0], d[1] - c[1], d[2] - c[2]) for c, d in gone.items())
@@ -4134,7 +4305,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         else:
             warn.append(text + ("（このままでよいと確かめた）" if [key, text] in fine else ""))
     if easy:
-        doubts += new_kinds(old, book, ch) + left_column(old, book, ch) + stops_short(old, book, ch, gone) + left_empty(old, book, ch) + moved_columns(old, book, ch) + (out_of_order(old, book, ch) if len(ch) <= 5000 else [])
+        doubts += slid_off(old, book, gone) + new_kinds(old, book, ch) + left_column(old, book, ch) + stops_short(old, book, ch, gone) + left_empty(old, book, ch) + moved_columns(old, book, ch) + (out_of_order(old, book, ch) if len(ch) <= 5000 else [])
         if big := [c for c, (a, b) in ch.items() if "%" in book.formats.get(c, "") and isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(b) > 1 >= abs(a)]:
             doubts.append((big, f"{a1(big[0])} は % の書式で、{book.cells[big[0]]:g} は {book.cells[big[0]] * 100:g}% の意味になる。{book.cells[big[0]]:g}% のつもりなら {book.cells[big[0]] / 100:g} にする"))
         if (n := p.state.get("old_book")) and ch:
@@ -4194,7 +4365,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     if lost and not p.newborn:
         text = "前の合格版から失われたもの: " + "、".join(lost)
         if removed_ok:
-            warn.append(f"{text}（わざと: {removed_ok}）")
+            warn.insert(0, f"{text}（わざと: {removed_ok}）")
         else:
             ng.append(f'{text}。戻す（本人がよいと言ったときだけ --removed-ok "その言葉"）')
     if stray := [c for c in ch if not any(inside(c, b) for i in items for b in i.boxes)]:
@@ -5118,6 +5289,7 @@ def command(a: argparse.Namespace) -> int:
                        "NestedText.from_tree = lambda self, node: node.text or (\"\" if self.expected_type is str else None)")
         if back_ := put_back_shapes(p.base(), p.book_path):
             print(f"保存で落ちた図形 {len(back_)} 個を、前のブックから戻した（位置は前のまま）")
+        put_back_details(p.base(), p.book_path)
         if chart_texts(p.base())["None"]:
             raise Stop("もとのグラフにも None という文字があるので、自動では直せない")
         if not none_added(p.base(), p.book_path):
