@@ -4,6 +4,7 @@
 
 出てくる .py は標準ライブラリと openpyxl だけで動く。最後に .py を実際に動かし、できた Excel を元と全セル比べて違いを出す。
 違いか、変換できないもの（マクロなど）があれば終了コード 1。出力の名前の .py が既にあれば、上書きせずに止まる。
+.py が保存されない環境のために、同じ中身の .py.txt も並べて残す（この道具も xlsx2py.py.txt のまま動く）。
 """
 import datetime as dt
 import inspect
@@ -535,6 +536,10 @@ def main(argv):
         return 2
     src = Path(argv[0])
     dst = Path(argv[1]) if len(argv) == 2 else src.with_name(src.stem + "_build.py")
+    text = dst.with_name(dst.name + ".txt") if dst.suffix == ".py" else None                 # .py を保存できない環境でも残るよう、同じ中身を並べる
+    if text and text.exists():
+        print(f"止めた: {text} は既にある。別の名前にするか、別の場所へ移してからやり直す", file=sys.stderr)
+        return 1
     if dst.exists():                                                                        # 直したあとの .py を、元の Excel の中身で消さない
         print(f"止めた: {dst} は既にある。別の名前にするか、別の場所へ移してからやり直す", file=sys.stderr)
         return 1
@@ -558,6 +563,8 @@ def main(argv):
             print("出てきたコードが動かなかった（作った .py は消した）")
             return 1
         bad = diff(src, out)
+    if text:
+        text.write_bytes(dst.read_bytes())
     print(f"作った: {dst}（{len(dst.read_text(encoding='utf-8').splitlines())} 行・{dst.stat().st_size // 1024} KB）")
     print("変換できないもの: " + ("、".join(lost) if lost else "なし"))
     print("元との違い: " + ("\n  " + "\n  ".join(bad) if bad else "なし（全セルの値・式・書式を比べた）"))

@@ -11,14 +11,19 @@ description: Excel（.xlsx）を作る・直すときの手順と道具。変更
 ```
 python excel_harness.py brief "頼まれたことをそのまま書く"
 ```
+`excel_harness.py` が無く `excel_harness.py.txt` だけがあるときは、名前を変えずに `python excel_harness.py.txt brief "…"` と動かしてよい（このとき `.py` の写しも自動でできる）。
 コマンド画面が無く、Python だけ使えるなら、同じことをこう動かす（以後の命令も、この形に読み替える。`python` が無ければ `python3`）。
 ```python
 import os, sys
 os.chdir("ブックのある場所"); sys.path.insert(0, ".")
+if not os.path.exists("excel_harness.py"):      # .py.txt だけが残っているとき、.txt を取った写しを作る
+    import shutil; shutil.copyfile("excel_harness.py.txt", "excel_harness.py")
 import excel_harness
 excel_harness.main(["brief", "頼まれたことをそのまま書く"])
 ```
 - 動いた証拠: 出力の最後が「―― 終わり（1/1 ページ）――」のような行（数字はブックで変わる）で、ブックと同じ場所に `history_state.json` と `spec.md` ができている。この2つを確かめ、最後の行を本人に見せてから先へ進む。
+- **名前が .py のファイルは、保存されずに消える環境がある。** 残したい .py は、名前の最後に .txt を付けて保存する（`作成.py.txt`）。使うときは .txt を取って .py に戻しても、付けたまま `python 作成.py.txt` と動かしてもよい。正本の 作成.py と道具は、`excel_harness.py` を動かすたびに .py と .py.txt の両方がそろい、.py が消えていれば .py.txt から戻る。自分で書いたほかの .py は、自分で .py.txt にして残す。
+- 終わるときは、ファイルの一覧を見て、`作成.py.txt`（.py が正本のとき）・`spec.md`・`history_state.json` があることを確かめる。
 - 動かないとき（ファイルが無い、Python が使えないなど）: 直し始めずに、出たエラーをそのまま本人に見せる。動かしたふりをしない。
 - 頼みごとがまだ無く「SKILL.md を進めて」とだけ言われたとき（ブックは直さない）:
   1. `brief "まず中身を知る"` を動かし、出てきた項目を `brief --id R1` のように読む。

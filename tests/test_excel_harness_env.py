@@ -196,7 +196,7 @@ def test_all_commands_stay_inside_work_folder(work, use_py):
         build(work.book)
         fill(work.book, RESULTS)
         work.run("init", "book.xlsx", code=0)
-    first = {"0001_book.xlsx", "0001_spec.md", "state.json", "LOG.md"} | ({"0001_make.py"} if use_py else set())
+    first = {"0001_book.xlsx", "0001_spec.md", "state.json", "LOG.md"} | ({"0001_make.py.txt"} if use_py else set())
     assert set(work.history()) == first
     work.run("brief", "基準値を見直す", code=0)
     work.run("impact", code=0)

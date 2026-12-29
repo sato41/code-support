@@ -1860,3 +1860,93 @@ assert codes == [0, 0] and "履歴を作った" in Out.text and Out.text.count("
     r = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert r.returncode == 0, r.stderr
     assert (tmp_path / "history_state.json").exists() and (tmp_path / "spec.md").exists()
+
+
+def lose_py():
+    """対象の環境: 名前が .py のファイルだけが、次に使うときには消えている。"""
+    for x in list(Path(".").glob("*.py")):
+        x.unlink()
+
+
+def test_py_that_is_not_kept_comes_back_from_its_text_copy(pyproj, capsys):
+    assert Path("make.py.txt").read_bytes() == Path("make.py").read_bytes()
+    assert Path("history_0001_make.py.txt").exists() and not list(Path(".").glob("history_*.py"))
+    Path("make.py").write_text(SMALL_PY.replace("= 10", "= 11"), encoding="utf-8")
+    assert h.main(["impact"]) == 0
+    lose_py()
+    capsys.readouterr()
+    assert h.main(["impact"]) == 0
+    got = capsys.readouterr()
+    assert "make.py.txt から戻した" in got.err and "10 → 11" in got.out
+    assert h.Project(Path.cwd()).tracked() == ["book.xlsx", "spec.md", "make.py"]
+
+
+def test_edited_text_copy_is_used_and_a_clash_stops(pyproj, capsys):
+    Path("make.py.txt").write_text(SMALL_PY.replace("= 10", "= 12"), encoding="utf-8")
+    assert h.main(["impact"]) == 0
+    assert openpyxl.load_workbook("book.xlsx").active["A1"].value == 12
+    Path("make.py").write_text(SMALL_PY.replace("= 10", "= 13"), encoding="utf-8")
+    Path("make.py.txt").write_text(SMALL_PY.replace("= 10", "= 14"), encoding="utf-8")
+    capsys.readouterr()
+    assert h.main(["impact"]) == 1
+    assert "どちらが新しいか分からない" in capsys.readouterr().err
+    assert "= 13" in Path("make.py").read_text(encoding="utf-8") and "= 14" in Path("make.py.txt").read_text(encoding="utf-8")
+
+
+def test_both_copies_lost_come_back_from_the_last_version(pyproj, capsys):
+    Path("make.py").write_text(SMALL_PY.replace("= 10", "= 11"), encoding="utf-8")
+    h.main(["save", "途中", "--wip"])
+    lose_py()
+    Path("make.py.txt").unlink()
+    assert h.main(["impact"]) == 0
+    assert "版 2 の写しから戻した" in capsys.readouterr().err and "= 11" in Path("make.py").read_text(encoding="utf-8")
+
+
+def test_restore_sets_both_copies(pyproj):
+    Path("make.py").write_text(SMALL_PY.replace("= 10", "= 11"), encoding="utf-8")
+    h.main(["save", "途中", "--wip"])
+    lose_py()
+    assert h.main(["restore", "1"]) == 0
+    assert "= 10" in Path("make.py").read_text(encoding="utf-8") and Path("make.py.txt").read_bytes() == Path("make.py").read_bytes()
+    assert h.main(["impact"]) == 0
+
+
+def test_start_from_a_text_copy_only(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("make.py.txt").write_text(SMALL_PY, encoding="utf-8")
+    assert h.main(["init", "book.xlsx", "--py", "make.py.txt"]) == 0
+    assert Path("make.py").exists() and h.Project(tmp_path).state["py"] == "make.py"
+
+
+def test_history_kept_as_py_by_the_former_version_still_works(pyproj, capsys):
+    Path("history_0001_make.py.txt").rename("history_0001_make.py")
+    Path("make.py").write_text(SMALL_PY.replace("= 10", "= 11"), encoding="utf-8")
+    assert h.main(["save", "途中", "--wip"]) == 0 and h.main(["restore", "1"]) == 0
+    assert "= 10" in Path("make.py").read_text(encoding="utf-8")
+    Path("history_0001_make.py").unlink()      # 前の版で始めたものが、環境の都合で消えていたとき
+    capsys.readouterr()
+    assert h.main(["impact"]) == 0 and h.main(["restore", "1"]) == 1
+    assert "写しが無いので、戻せない" in capsys.readouterr().err
+
+
+def test_tool_runs_as_text_and_keeps_both_names(tmp_path):
+    import subprocess
+    tool = Path(h.__file__)
+    shutil.copyfile(tool, tmp_path / "excel_harness.py.txt")
+    shutil.copyfile(tool.with_name("xlsx2py.py"), tmp_path / "xlsx2py.py.txt")
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    wb.save(tmp_path / "book.xlsx")
+
+    def run(*a):
+        return subprocess.run([sys.executable, *a], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    r = run("xlsx2py.py.txt", "book.xlsx", "make.py")
+    assert r.returncode == 0 and (tmp_path / "make.py.txt").read_bytes() == (tmp_path / "make.py").read_bytes(), r.stdout + r.stderr
+    (tmp_path / "make.py").unlink()
+    r = run("excel_harness.py.txt", "init", "book.xlsx", "--py", "make.py")
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "excel_harness.py").exists() and (tmp_path / "xlsx2py.py").exists()
+    guide = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    assert "python excel_harness.py.txt brief" in guide and "import excel_harness.py" not in guide
+    assert run("-c", "import excel_harness").returncode == 0
+    assert run("xlsx2py.py.txt", "book.xlsx", "make.py").returncode == 1      # 既にあるものは上書きしない

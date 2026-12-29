@@ -3,6 +3,8 @@
 git は要らない。1つのフォルダで1つのブックを扱い、そのフォルダの外には書かない。新しいフォルダも作らない。
 履歴は、ブックと同じ場所に history_ で始まる名前で並べる（前の版の道具が作った history フォルダがあれば、そのまま使う）
 （LibreOffice に計算させるときだけ、システムの一時フォルダを使い、終わったら消す）。
+名前が .py のファイルを保存できない環境のために、.py には同じ中身の .py.txt を並べて残し、.py が消えていたらそこから戻す。
+この道具も excel_harness.py.txt のまま動く（python excel_harness.py.txt brief …）。
 マクロはブックに入れない。VBA のソースを vba_名前.txt に置いて版に残し、Excel への組み込みと実行は本人がする。
 
   python excel_harness.py init ブック.xlsx         今ある Excel を直していく
@@ -97,7 +99,8 @@ UNTRACEABLE = {"INDIRECT", "OFFSET"}
 PARTIAL = {"INDEX", "OFFSET"}      # 書いてある範囲の一部か、よそだけを見る関数
 POSITION_ONLY = {"ROW", "COLUMN", "ROWS", "COLUMNS"}      # 場所だけを使い、中身は見ない関数
 WIP = "【途中・点検前】"
-TOOLS = {Path(__file__).name, "xlsx2py.py"}      # 版に入れない道具
+MODULE = Path(__file__).name.split(".py")[0]
+TOOLS = {f"{MODULE}.py", f"{MODULE}.py.txt", "xlsx2py.py", "xlsx2py.py.txt"}      # 版に入れない道具
 BRIEF = "brief_"      # brief --files が書くファイルの名前の頭
 OWN = (HISTORY + "_", BRIEF)      # 道具が作るファイル。版には入れない
 RESULTS = "results.json.gz"      # 最後の合格版の計算結果
@@ -126,6 +129,7 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
 - 行や列を足す・抜くときは、まず表の外か空いた行で済まないかを考える。openpyxl の insert_rows・delete_rows は、式の参照・結合・条件付き書式・
   入力規則・グラフの位置を直さない。使うなら全部を自分で直し、ほかのシートの式と、説明文の中のセル番地も `brief --find 集計!H14`（シートつきなら、そのセルを見ている式と文だけ）で探して直す。
   結合・条件付き書式・グラフの場所は `brief --cell` の最後に出る。横に別の表が並んでいるときは、行全体でなく、その表の列だけを移す。
+- 名前が .py のファイルは保存されない環境がある。自分で書いたコードを残すときは、名前の最後に .txt を付ける（例: 直す.py.txt。python 直す.py.txt でそのまま動く）。
 - NG を消すために「確認」の値・設計書・点検を緩めない。直せないときは、そのまま本人に伝える。
 - 入力の値が変わって「確認」が合わなくなったときだけは、「確認」を新しい値に書き換えてよい。ブックの計算結果を写さず、新しい入力から
   自分で計算し直し、計算の過程を confirm に書く。式も変えたときは、先に元の式のまま、新しい入力で合うことを確かめる。
@@ -150,7 +154,7 @@ KEEP = "openpyxl の普通の読み書きで消える。直すコードの先頭
 KEEP_UNDER = KEEP + "。結合し直すときは、merge_cells でなく ws.merged_cells.add('A1:B1') を使う"
 KEEP_SPILL = KEEP + "。式を変えるときは ws['A1'].value.text を書き換える"
 HOW_XLSX = "Excel を直す。openpyxl で開いて保存すると、図形・ピボット・一部の入力規則などが落ちることがある（check が見つける）。グラフがあれば、保存した後に必ず python " + Path(__file__).name + " fix を動かす。\n   結合したセルの下に隠れた値は、" + KEEP_UNDER + "。\n   " + "スピルの式の印は、" + KEEP_SPILL + "。\n   " + '空の文字（""）が入ったセルとふりがなも、' + KEEP + "。"
-HOW_PY = "正本の .py だけを直す。{book} は .py から作り直されるので直接直さない。"
+HOW_PY = "正本の .py だけを直す（同じ中身の .py.txt は道具がそろえる。.py が保存されない環境では .py.txt のほうを直してもよい。両方は直さない）。{book} は .py から作り直されるので直接直さない。"
 
 
 class Stop(Exception):
@@ -1018,6 +1022,36 @@ class Project:
         """履歴のファイルの場所。"""
         return self.root / f"{self.shown}{name}"
 
+    def sync_py(self) -> None:
+        """正本の .py と、並べて残す .py.txt をそろえる。片方だけならもう片方を作り、片方だけ直されていれば写す。"""
+        if not self.source:
+            return
+        seen = self.state.setdefault("txt", {})
+        names = {x.name[:-4] for x in self.root.glob("*.py.txt")} | {x.name for x in self.root.glob("*.py")} | {self.source.name}
+        for n in sorted(x for x in names if x not in TOOLS and not x.startswith(OWN)):
+            py, txt = self.root / n, self.root / f"{n}.txt"
+            if not py.exists() and not txt.exists():
+                last = next((v for v in reversed(self.state["versions"]) if n in v["files"] and self.stored(v["n"], n).exists()), None)
+                if last is None:
+                    raise Stop(f"正本の {n} も {n}.txt も無い。元のファイルを、ブックと同じ場所に置く")
+                shutil.copyfile(self.stored(last["n"], n), py)
+                print(f"注意: {n} が無くなっていたので、版 {last['n']} の写しから戻した。それより後の直しは残っていない", file=sys.stderr)
+            if not py.exists():
+                shutil.copyfile(txt, py)
+                print(f"{n} が無くなっていたので、{txt.name} から戻した", file=sys.stderr)
+            elif txt.exists() and py.read_bytes() != txt.read_bytes():
+                if digest(py.read_bytes()) == seen.get(n):
+                    shutil.copyfile(txt, py)
+                    print(f"{txt.name} が直されていたので、{n} に写した", file=sys.stderr)
+                elif digest(txt.read_bytes()) == seen.get(n):
+                    shutil.copyfile(py, txt)
+                else:
+                    raise Stop(f"{n} と {txt.name} の中身が違い、どちらが新しいか分からない。残すほうを決めて、もう片方を別の場所へ移してからやり直す")
+            elif not txt.exists():
+                shutil.copyfile(py, txt)
+            seen[n] = digest(py.read_bytes())
+        self.write_state()
+
     def write_state(self) -> None:
         tmp = self.at("state.tmp")
         tmp.write_text(json.dumps(self.state, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -1032,12 +1066,16 @@ class Project:
             known = {*names, *codes, *TOOLS, self.state["guide"]}
             folders = [d for d in self.root.iterdir() if d.is_dir() and d.name != HISTORY and d.name[0] not in "._"]
             near = [*(x for x in self.root.iterdir() if not x.name.startswith(OWN)), *(x for d in folders for x in d.iterdir() if x.name in text or (x.suffix == ".py" and d.name in text))]
-            names += codes + sorted(n for x in near if x.is_file() and (n := x.relative_to(self.root).as_posix()) not in known and (x.name in text or x.suffix == ".py"))
+            names += codes + sorted(n for x in near if x.is_file() and not x.name.endswith(".py.txt") and (n := x.relative_to(self.root).as_posix()) not in known and (x.name in text or x.suffix == ".py"))
         return [n for n in names if (self.root / n).exists()]
 
     def stored(self, n: int, name: str) -> Path:
         """版 n の写し。フォルダを作れない環境でも使えるよう、同じ場所に並べる。"""
-        return self.at(f"{n:04d}_{name.replace('/', '__')}")
+        path = self.at(f"{n:04d}_{name.replace('/', '__')}")
+        if name.endswith(".py"):      # .py は .py.txt で残す。前の版の道具が .py のまま残したものは、そのまま使う
+            text = path.with_name(path.name + ".txt")
+            return path if path.exists() and not text.exists() else text
+        return path
 
     def book_at(self, n: int | None) -> Path:
         return self.stored(self.version(n)["n"], self.state["book"])
@@ -1049,6 +1087,8 @@ class Project:
             raise Stop(f"版 {n} は無い")
         for name, sha in v["files"].items():
             f = self.stored(n, name)
+            if name.endswith(".py") and not f.exists():      # .py を保存できない環境で消えたもの。ブックの点検には要らないので、戻すときだけ止める
+                continue
             if not f.exists() or digest(f.read_bytes()) != sha:
                 raise Stop(f"{f.relative_to(self.root).as_posix()} が保存したときと違う（書き換えられたか消えた）")
         return v
@@ -1071,7 +1111,7 @@ class Project:
         head = "replaced_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         for n in names:
             if (self.root / n).exists():
-                shutil.copyfile(self.root / n, self.at(f"{head}_{n.replace('/', '__')}"))
+                shutil.copyfile(self.root / n, self.at(f"{head}_{n.replace('/', '__')}" + ".txt" * n.endswith(".py")))
         return f"{self.shown}{head}_*"
 
     def build(self) -> Book:
@@ -1820,11 +1860,11 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     if flat:
         lost.append(f"値に変わった式 {len(flat)} 個（{some(flat, 3)}）")
     if dropped := lost_under(old, book, gone):
-        lost.append(f"結合の下に隠れていた値 {len(dropped)} 個（{some(dropped, 3)}。見えないが式からは使われる。{KEEP_UNDER.format(stem=Path(__file__).stem)}）")
-    lost += [f"{what}（{some(cells, 3)}。{how.format(stem=Path(__file__).stem)}）" for what, cells, how in lost_marks(old, book)]
+        lost.append(f"結合の下に隠れていた値 {len(dropped)} 個（{some(dropped, 3)}。見えないが式からは使われる。{KEEP_UNDER.format(stem=MODULE)}）")
+    lost += [f"{what}（{some(cells, 3)}。{how.format(stem=MODULE)}）" for what, cells, how in lost_marks(old, book)]
     # 消えたのか、わざと消したのかは、後から見ても分からない。NG にはせず知らせる
     if old.blanks and not book.blanks and (seen := seen_blanks(book, old.blanks)[0]):
-        warn.append(f'空の文字（""）が入ったセル {len(old.blanks)} 個が、1つも無くなった（{some(seen, 3)}。COUNTA や = で見ている式の結果が変わる）。わざとでなければ戻す。{KEEP.format(stem=Path(__file__).stem)}')
+        warn.append(f'空の文字（""）が入ったセル {len(old.blanks)} 個が、1つも無くなった（{some(seen, 3)}。COUNTA や = で見ている式の結果が変わる）。わざとでなければ戻す。{KEEP.format(stem=MODULE)}')
     if len(book.under) > len(old.under):
         warn.append(f"結合の下に隠れた値が増えた {len(old.under)}→{len(book.under)}（見えないが式からは使われる）: {some([c for c in book.under if c not in old.under] or book.under, 3)}")
     if lost:
@@ -2305,6 +2345,21 @@ def write_files(p: Project, book: Book, rules: str, items: list[Item], ask: str,
 
 
 # ---- 操作 -------------------------------------------------------------------
+def keep_tools(root: Path) -> None:
+    """道具そのものも .py と .py.txt の両方を残す（.py が保存されない環境で、次に使えるように）。動いているほうを正しいとみなす。"""
+    me = Path(__file__).resolve()
+    if me.parent != root.resolve():
+        return
+    for name in (f"{MODULE}.py", "xlsx2py.py"):
+        py, txt = root / name, root / f"{name}.txt"
+        a, b = (txt, py) if me == txt.resolve() or not py.exists() else (py, txt)
+        try:
+            if a.exists() and (not b.exists() or a.read_bytes() != b.read_bytes()):
+                shutil.copyfile(a, b)
+        except OSError:      # 書けない場所でも、作業は続けられる
+            pass
+
+
 def init(root: Path, name: str, py: str | None) -> int:
     if (root / HISTORY / "state.json").exists() or (root / f"{HISTORY}_state.json").exists():
         raise Stop("このフォルダはもう始めている")
@@ -2316,8 +2371,10 @@ def init(root: Path, name: str, py: str | None) -> int:
     if Path(name).suffix.lower() != ".xlsx":
         raise Stop(".xlsx だけを扱う。マクロ入り（.xlsm）は、原本を残したまま、Excel で .xlsx として保存したものを置き、"
                    "マクロは Alt+F11 で開いて中身を vba_名前.txt に写す（この環境ではマクロを残したまま保存できない）")
-    if py and not (root / py).exists():
-        raise Stop(f"{py} が無い")
+    if py and py.endswith(".py.txt"):
+        py = py[:-4]
+    if py and not (root / py).exists() and not (root / f"{py}.txt").exists():
+        raise Stop(f"{py} も {py}.txt も無い")
     if not py and not (root / name).exists():
         raise Stop(f"{name} が無い（新しく作るなら、Excel を作る .py を書いて --py で指定する）")
     guide = "AGENTS.md" if not (root / "AGENTS.md").exists() else "AGENTS_excel.md"
@@ -2325,6 +2382,7 @@ def init(root: Path, name: str, py: str | None) -> int:
         state = {"book": name, "py": py, "guide": guide, "versions": [], "confirmed": {}}
         (root / f"{HISTORY}_state.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
         p = Project(root)
+        p.sync_py()
         book = p.build()
         if not (root / SPEC).exists():
             rows = [f"# {name} の設計書\n", "## 決まり", "- （本人に直されたこと・守る約束を1行ずつ）\n"]
@@ -2334,7 +2392,7 @@ def init(root: Path, name: str, py: str | None) -> int:
             rows += ["<!-- 書き方: 範囲＝この項目が受け持つセル（シート!* でシート全体）。入力＝値が日々変わってよいセル（変わっても見直しを求めない）。エラー可＝#N/A などが出てよいセル。マクロ＝vba_名前.txt。",
                      "     確認＝答えの分かっている値（例「- 確認: 集計!B5 = 120 ± 0.01」）。1つのシートを複数の項目に分けてよい。 -->\n"]
             (root / SPEC).write_text("\n".join(rows), encoding="utf-8")
-        how = HOW_PY.format(book=name) if py else HOW_XLSX.format(stem=Path(__file__).stem)
+        how = HOW_PY.format(book=name) if py else HOW_XLSX.format(stem=MODULE)
         (root / guide).write_text(AGENTS.format(me=Path(__file__).name, spec=SPEC, how=how, book=name, intake=(IN_PY if py else IN_XLSX).format(book=name)), encoding="utf-8")
         items = read_spec(root)[1]
         for i in items:      # 出発点の中身を基準にする（正しいと確かめたという意味ではない）
@@ -2352,6 +2410,7 @@ def init(root: Path, name: str, py: str | None) -> int:
 
 def command(a: argparse.Namespace) -> int:
     root = Path.cwd()
+    keep_tools(root)
     if a.cmd == "init":
         return init(root, a.book, a.py)
     if a.cmd == "brief" and not any((root / x).exists() for x in (f"{HISTORY}_state.json", f"{HISTORY}/state.json")):
@@ -2363,6 +2422,8 @@ def command(a: argparse.Namespace) -> int:
     if getattr(a, "removed_ok", None) is not None and len(a.removed_ok.strip()) < 3:
         raise Stop("--removed-ok には、なぜ減らしてよいかを本人の言葉で書く")
     p = Project(root)
+    if a.cmd not in ("log", "restore"):      # 正本が両方とも壊れていても、戻す命令は動くように
+        p.sync_py()
     if a.cmd == "log":
         for v in reversed(p.state["versions"]):
             print(f"{v['n']:>4}  {v['time']}  {v['who']}  {v['kind']}{' ' if v['kind'] else ''}{v['message']}")
@@ -2387,6 +2448,8 @@ def command(a: argparse.Namespace) -> int:
         return 0
     if a.cmd == "restore":
         v = p.version(a.version)
+        if gone := [n for n in v["files"] if not p.stored(v["n"], n).exists()]:
+            raise Stop(f"版 {v['n']} の {'、'.join(gone)} の写しが無いので、戻せない（.py を保存できない環境で消えた可能性がある）")
         known = {(n, sha) for x in p.state["versions"] for n, sha in x["files"].items()}
         risk = [n for n in {*p.tracked(), *v["files"]} if (root / n).exists() and (n, digest((root / n).read_bytes())) not in known]
         kept = p.keep(sorted({*p.tracked(), *risk})) if risk or p.dirty() else None
@@ -2396,6 +2459,12 @@ def command(a: argparse.Namespace) -> int:
         if v.get("made"):      # 保存したときの対応をそのまま戻す。ここで「今の .py から作った」とすると、ずれや手直しが隠れる
             p.state.update(v["made"])
             p.write_state()
+        for n in v["files"]:
+            if n.endswith(".py") and (root / f"{n}.txt").exists():      # 並べて残す写しも、戻した中身にする
+                if (root / f"{n}.txt").read_bytes() not in ((root / n).read_bytes(),) and digest((root / f"{n}.txt").read_bytes()) != p.state.get("txt", {}).get(n):
+                    p.keep([f"{n}.txt"])
+                (root / f"{n}.txt").unlink()
+        p.sync_py()
         print(f"版 {v['n']} の中身に戻した（{'、'.join(v['files'])}）。残すなら save する" + (f"。戻す前の中身の控え: {kept}" if kept else ""))
         return 0
     if a.cmd == "save" and not a.message.strip():
