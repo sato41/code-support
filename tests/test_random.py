@@ -173,6 +173,8 @@ def test_done_stops_the_bad_and_passes_the_good(tmp_path, monkeypatch, capsys, k
         assert code == 1, out
     elif kind in ("式", "名前", "消す") and was[c] != now[c]:      # 使っている入力が消えたときも、必ず聞く
         assert code == 1 and "覚えている数字が変わった" in out, out
+    elif code and "が見ているのは" in out:      # 範囲を狭めた式は、入れ忘れかもしれないので聞く
+        assert kind == "式" and "新しい式" in out, out
     else:
         assert code == 0, out
         assert h.read_test(next(t for i in h.read_spec(tmp_path)[1] for t in i.tests))[0][:3] == c

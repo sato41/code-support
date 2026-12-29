@@ -24,7 +24,8 @@ TOP = "/mnt/data"        # 渡したファイルが置かれる場所。違え�
 found = lambda name: sorted(glob.glob(f"{TOP}/**/{name}", recursive=True), key=lambda p: (p.count("/"), p))
 if not found(BOOK) or not found("excel_harness.py*"):
     sys.exit("渡したファイルが見つからない: " + ", ".join(found("*.*")[:50]))
-os.chdir(os.path.dirname(found(BOOK)[0]))
+book = max(found(BOOK), key=os.path.getmtime)      # 同じ名前が何か所かにあれば、いちばん新しいもの
+os.chdir(os.path.dirname(book))
 if not FIRST and not os.path.exists("history_pack.txt"):
     sys.exit("ブックと同じ場所に history_pack.txt が無い。残る場所にあれば、一緒に渡す（無いまま続けると、前の履歴が消える）。本当に初めてなら FIRST = True にする。見つかったもの: " + ", ".join(found("history_pack.txt")))
 for t in ("excel_harness.py", "xlsx2py.py"):      # 道具を、ブックと同じ場所に置く
@@ -34,7 +35,7 @@ def run(*a):
     tool = "excel_harness.py" if os.path.exists("excel_harness.py") else "excel_harness.py.txt"
     r = subprocess.run([sys.executable, tool, "--book", BOOK, *a], capture_output=True, text=True, encoding="utf-8")
     print(r.stdout, r.stderr, "終了コード", r.returncode)
-print(os.getcwd(), os.listdir("."))
+print("使うブック:", book, os.listdir("."))
 run("brief", "頼まれたことをそのまま書く")
 ```
 **ファイルを渡し直すと、直したブックが前のものに戻る。** 直す・`done`・`ok` は、上のコードの最後の `run("brief", …)` を次に置き換え、1回の実行の中で続ける。終わったら、すぐ「残すファイル」を保存する。

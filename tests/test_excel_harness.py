@@ -2159,7 +2159,9 @@ def test_split_code_is_found_by_cell_and_comes_back(tmp_path, monkeypatch, capsy
     assert "[make_02_集計.py.txt" in out and "=SUM(B2:B6)" in out and "[make_01_入力.py.txt" in out
     x = Path("make_02_集計.py.txt")
     x.write_text(x.read_text(encoding="utf-8").replace("=SUM(B2:B6)", "=SUM(B2:B5)"), encoding="utf-8")
-    assert h.main(["done", "範囲を変えた"]) == 0
+    if h.main(["done", "範囲を変えた"]):      # 範囲を狭めたので、入れ忘れでないかを聞く
+        out = capsys.readouterr().out
+        assert "新しい式" in out and h.main(["ok", *asked_cells(out)]) == 0
     assert openpyxl.load_workbook("book.xlsx")["集計"]["B8"].value == "=SUM(B2:B5)"
     next_talk(tmp_path, monkeypatch, 1, "book.xlsx", "history_pack.txt")
     assert h.main(["impact"]) == 0 and Path("make_02_集計.py").read_bytes() == Path("make_02_集計.py.txt").read_bytes()
@@ -2608,6 +2610,17 @@ def book_of(n, end=None):
             "計!A1": "合計", "計!B1": f"=SUM(記録!B2:B{end})", "計!A2": "りんご", "計!B2": f"=SUMIFS(記録!B2:B{end},記録!A2:A{end},A2)", "計!A3": "みかん", "計!B3": f"=SUMIFS(記録!B2:B{end},記録!A2:A{end},A3)"}
 
 
+FRUIT = {"明細!A1": "品", "明細!B1": "額", "明細!C1": "備考", "明細!A2": "なし", "明細!B2": 300, "明細!C2": "要冷蔵", "明細!A3": "もも", "明細!B3": 100, "明細!C3": "贈答用", "明細!A4": "かき", "明細!B4": 200, "明細!C4": "訳あり", "明細!A5": "計", "明細!B5": "=SUM(B2:B4)"}
+
+
+def up_down(n):
+    """収入が上、支出が下、いちばん下に差引。"""
+    a, b = n + 2, n + 8
+    return {"会計!A1": "収入", "会計!B1": "額", **{f"会計!A{r}": f"収{r}" for r in range(2, a)}, **{f"会計!B{r}": 1000 + r for r in range(2, a)}, f"会計!A{a}": "収入の計", f"会計!B{a}": f"=SUM(B2:B{a - 1})",
+            f"会計!A{a + 2}": "支出", f"会計!B{a + 2}": "額", **{f"会計!A{a + 2 + k}": f"支{k}" for k in (1, 2, 3)}, **{f"会計!B{a + 2 + k}": 100 + k for k in (1, 2, 3)}, f"会計!A{b}": "支出の計", f"会計!B{b}": f"=SUM(B{a + 3}:B{b - 1})",
+            f"会計!A{b + 1}": "差引", f"会計!B{b + 1}": f"=B{a}-B{b}"}
+
+
 SCENES = {
     "途中に正しく足す": (bill(ITEMS), "明細!D5", bill([ITEMS[0], ("新", 5, 50), *ITEMS[1:]]), "通る"),
     "最初に正しく足す": (bill(ITEMS), "明細!D5", bill([("新", 5, 50), *ITEMS]), "通る"),
@@ -2655,6 +2668,15 @@ SCENES = {
     "条件を何セルかで渡す集計": ({**{f"表!A{r}": "abcd"[r % 4] for r in range(2, 10)}, **{f"表!B{r}": r for r in range(2, 10)}, "表!E2": "a", "表!E3": "b", "計!A1": "合計", "計!B1": "=SUMPRODUCT(SUMIFS(表!B2:B9,表!A2:A9,表!E2:E3))"}, "計!B1",
                      {**{f"表!A{r}": "abcd"[r % 4] for r in range(2, 11)}, **{f"表!B{r}": r for r in range(2, 11)}, "表!E2": "a", "表!E3": "b", "計!A1": "合計", "計!B1": "=SUMPRODUCT(SUMIFS(表!B2:B10,表!A2:A10,表!E2:E3))"}, "通る"),
     "全角かっこのシート名": ({"表（込み）!A1": "数", "表（込み）!B1": 10, "表（込み）!A2": "計", "表（込み）!B2": "=B1*2"}, "表（込み）!B2", {"表（込み）!A1": "数", "表（込み）!B1": 20, "表（込み）!A2": "計", "表（込み）!B2": "=B1*2"}, "通る"),
+    "並べ替えで備考を置いてくる": (FRUIT, "明細!B5", {**FRUIT, "明細!A2": "もも", "明細!B2": 100, "明細!A3": "かき", "明細!B3": 200, "明細!A4": "なし", "明細!B4": 300}, "聞く"),
+    "並べ替えで全部動かす": (FRUIT, "明細!B5", {**FRUIT, "明細!A2": "もも", "明細!B2": 100, "明細!C2": "贈答用", "明細!A3": "かき", "明細!B3": 200, "明細!C3": "訳あり", "明細!A4": "なし", "明細!B4": 300, "明細!C4": "要冷蔵"}, "通る"),
+    "新しい平均の範囲が足りない": (FRUIT, "明細!B5", {**FRUIT, "明細!E1": "平均", "明細!F1": "=AVERAGE(B2:B3)"}, "聞く"),
+    "新しい平均の範囲が正しい": (FRUIT, "明細!B5", {**FRUIT, "明細!E1": "平均", "明細!F1": "=AVERAGE(B2:B4)", "明細!E2": "件数", "明細!F2": "=COUNTA(A2:A4)"}, "通る"),
+    "四半期ごとの新しい計": ({**{f"表!A{r}": f"{r}月" for r in range(1, 13)}, **{f"表!B{r}": r for r in range(1, 13)}, "表!B13": "=SUM(B1:B12)"}, "表!B13",
+                   {**{f"表!A{r}": f"{r}月" for r in range(1, 13)}, **{f"表!B{r}": r for r in range(1, 13)}, "表!B13": "=SUM(B1:B12)", **{f"表!D{q}": f"第{q}期" for q in range(1, 5)}, **{f"表!E{q}": f"=SUM(B{q * 3 - 2}:B{q * 3})" for q in range(1, 5)}}, "通る"),
+    "新しい計算の列が届かない": (FRUIT, "明細!B5", {**FRUIT, "明細!D1": "込み", "明細!D2": "=ROUND(B2*1.1,0)", "明細!D3": "=ROUND(B3*1.1,0)"}, "聞く"),
+    "新しい計算の列が届く": (FRUIT, "明細!B5", {**FRUIT, "明細!D1": "込み", **{f"明細!D{r}": f"=ROUND(B{r}*1.1,0)" for r in (2, 3, 4)}}, "通る"),
+    "上の表に行を足す": (up_down(3), "会計!B12", up_down(4), "通る"),
     "例外の行の率をつぶす": ({**{f"計!A{r}": r * 100 for r in (2, 3, 4)}, "計!C2": "=A2*0.1", "計!C3": "=A3*0.1", "計!C4": "=A4*0.08", "計!C5": "=SUM(C2:C4)"}, "計!C5",
                  {**{f"計!A{r}": r * 100 for r in (2, 3, 4)}, "計!C2": "=A2*0.1", "計!C3": "=A3*0.1", "計!C4": "=A4*0.1", "計!C5": "=SUM(C2:C4)"}, "聞く"),
     "合計の行まで範囲を伸ばす": ({**{f"記録!B{r}": r * 10 for r in range(2, 9)}, "記録!B9": "=SUM(B2:B8)", "計!B1": "=SUM(記録!B2:B8)"}, "計!B1",
@@ -3663,3 +3685,63 @@ def test_hand_edited_book_can_become_the_source_again(tmp_path, monkeypatch, cap
     assert h.main(["brief", "続き"]) == 1 and "code --end --keep-book" in capsys.readouterr().err
     assert h.main(["code", "--end", "--keep-book"]) == 0 and h.main(["done", "本人の変更"]) == 0, capsys.readouterr()
     assert openpyxl.load_workbook("表.xlsx").active["A1"].value == 5 and Path("作成.py").exists()
+
+
+@needs_office
+def test_person_removed_from_a_table_named_by_two_columns(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def cells(rows):
+        out = {"手当!A1": "店", "手当!B1": "氏名", "手当!C1": "額", "手当!D1": "率", "手当!E1": "手当"}
+        for r, (a, b, v) in enumerate(rows, 2):
+            out.update({f"手当!A{r}": a, f"手当!B{r}": b, f"手当!C{r}": v, f"手当!D{r}": 0.1, f"手当!E{r}": f"=C{r}*D{r}"})
+        n = len(rows) + 2
+        return {**out, f"手当!A{n}": "計", f"手当!E{n}": f"=SUM(E2:E{n - 1})"}
+    rows = [("本店", "佐藤", 1000), ("本店", "鈴木", 2000), ("駅前", "田中", 3000), ("駅前", "森", 4000)]
+    write_book(cells(rows))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "手当!E3", "手当!E6"]) == 0
+    write_book(cells([rows[0], *rows[2:]]))
+    capsys.readouterr()
+    assert h.main(["done", "鈴木が辞めた"]) == 1
+    out = capsys.readouterr().out
+    assert "手当!E3（鈴木・手当） が無くなった" in out, out
+    code = h.main(["done", "鈴木が辞めた", "--removed-ok", "手当!E3 はもう要らない"])
+    if code:
+        assert h.main(["ok", *asked_cells(capsys.readouterr().out)]) == 0
+    assert remembered() == ["手当!E5 = 800"]
+
+
+@needs_office
+def test_list_from_another_sheet_comes_back(tmp_path, monkeypatch, capsys):
+    import zipfile
+    monkeypatch.chdir(tmp_path)
+    write_book({**bill(ITEMS), "候補!A1": "a", "候補!A2": "b"})
+    with zipfile.ZipFile("book.xlsx") as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    ext = ('<extLst><ext xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" uri="{CCE6A557-97BC-4B89-ADB6-D9C93CAAB3DF}"><x14:dataValidations xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main" count="1">'
+           '<x14:dataValidation type="list" allowBlank="1" showErrorMessage="1"><x14:formula1><xm:f>候補!$A$1:$A$2</xm:f></x14:formula1><xm:sqref>A2:A4</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>')
+    files["xl/worksheets/sheet1.xml"] = files["xl/worksheets/sheet1.xml"].replace(b"</worksheet>", ext.encode() + b"</worksheet>")
+    with zipfile.ZipFile("book.xlsx", "w", zipfile.ZIP_DEFLATED) as z:
+        for n, d in files.items():
+            z.writestr(n, d)
+    set_app("book.xlsx", "Microsoft Excel")
+    assert h.main(["brief", "x"]) == 0 and len(h.Book(Path("book.xlsx")).rules) == 1
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["C2"] = 11
+    wb.save("book.xlsx")
+    assert len(h.Book(Path("book.xlsx")).rules) == 0
+    capsys.readouterr()
+    assert h.main(["done", "価を直した"]) == 0, capsys.readouterr().out
+    assert len(h.Book(Path("book.xlsx")).rules) == 1
+
+
+def test_broken_file_is_explained(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    assert h.main(["brief", "x"]) == 0
+    Path("book.xlsx").write_bytes(b"not a book")
+    assert h.main(["log"]) == 0      # 壊れていても、版を見て戻せる
+    for cmd in (["brief", "続き"], ["done", "直した"]):
+        capsys.readouterr()
+        assert h.main(cmd) == 1 and "止めた" in capsys.readouterr().err
+    assert h.main(["restore", "1"]) == 0 and h.main(["log"]) == 0
