@@ -2181,3 +2181,29 @@ def test_done_asks_about_a_new_total(proj, capsys):
     assert h.main(["done", "合計を足した"]) == 0
     out = capsys.readouterr().out
     assert "■ 本人に聞く" in out and "ok まとめ!B5" in out and "まとめ!B5（合計" in out
+
+
+@pytest.mark.parametrize("layout", ["別々", "1か所", "平ら"])
+def test_code_in_the_skill_works_wherever_the_files_are_put(tmp_path, monkeypatch, layout):
+    """SKILL.md のコードをそのまま動かす。道具とブックが別のフォルダに置かれても、同じ場所に置かれても動く。"""
+    import subprocess
+    skill = Path(h.__file__).with_name("SKILL.md").read_text(encoding="utf-8")
+    code = re.search(r"```python\n(.*?)```", skill, re.S)[1]
+    monkeypatch.chdir(tmp_path)
+    make()
+    top = tmp_path / "data"
+    tools, work = {"別々": ("Skills/excel-work", "Works/案件"), "1か所": ("Works/案件", "Works/案件"), "平ら": ("", "")}[layout]
+    (top / tools).mkdir(parents=True, exist_ok=True)
+    (top / work).mkdir(parents=True, exist_ok=True)
+    shutil.copyfile("book.xlsx", top / work / "表.xlsx")
+    shutil.copyfile(h.__file__, top / tools / "excel_harness.py.txt")
+    code = code.replace('"ブック.xlsx"', '"表.xlsx"').replace('"/mnt/data"', repr(str(top)))
+
+    def go(extra=""):
+        return subprocess.run([sys.executable, "-c", code + extra], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    r = go()
+    assert "終了コード 0" in r.stdout and (top / work / "history_pack.txt").exists(), r.stdout + r.stderr
+    r = go('sys.path.insert(0, ".")\nimport excel_harness, openpyxl\nw = openpyxl.load_workbook(BOOK); w["入力"]["B2"] = 20; w.save(BOOK)\nrun("impact")\n')
+    assert "10 → 20" in r.stdout, r.stdout + r.stderr      # 2回目に動かしても、直したブックを上書きしない
+    r = subprocess.run([sys.executable, "-c", code.replace("表.xlsx", "無い.xlsx")], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    assert r.returncode and "見つからない" in r.stderr and "表.xlsx" in r.stderr
