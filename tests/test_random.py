@@ -149,3 +149,28 @@ def test_every_cell_is_on_some_page(tmp_path, monkeypatch, seed):
                 for part in re.findall(r"(?:^|、)([A-Z]+\d+(?::[A-Z]+\d+)?)(?=、|: )", x) + re.findall(r"!([A-Z]+\d+:[A-Z]+\d+)\"）$", x):
                     seen |= set(book.pick([h.parse_ref(part, i.title)]))
     assert seen == set(book.cells)
+
+
+@needs_office
+@pytest.mark.parametrize("kind,seed", [(k, s + 40) for k, s in CASES])
+def test_done_stops_the_bad_and_passes_the_good(tmp_path, monkeypatch, capsys, kind, seed):
+    """done だけで進めたとき、壊れたものと、式の変更で動いた覚えた数字を止め、それ以外は通す。"""
+    monkeypatch.chdir(tmp_path)
+    old = rb.Model(seed)
+    new = changed(old, kind)
+    old.save("book.xlsx")
+    assert h.main(["brief", "試す"]) == 0
+    was, now = old.values(), new.values()
+    c = old.rnd.choice(sorted(c for c, v in old.cells.items() if isinstance(v, tuple)))
+    assert h.main(["ok", h.cell_name(c)]) == 0
+    new.save("book.xlsx")
+    capsys.readouterr()
+    code = h.main(["done", "変えた"])
+    out = capsys.readouterr().out
+    if kind in ("式を値に", "グラフ", "割り算"):
+        assert code == 1, out
+    elif kind in ("式", "名前") and was[c] != now[c]:
+        assert code == 1 and "覚えている数字が変わった" in out, out
+    else:
+        assert code == 0, out
+        assert h.read_test(next(t for i in h.read_spec(tmp_path)[1] for t in i.tests))[0][:3] == c

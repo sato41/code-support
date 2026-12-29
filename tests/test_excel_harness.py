@@ -2042,8 +2042,8 @@ def test_history_comes_back_from_one_file_in_the_next_talk(proj, tmp_path, monke
 def test_py_source_survives_the_next_talk(pyproj, tmp_path, monkeypatch, capsys):
     Path("make.py").write_text(SMALL_PY.replace("= 10", "= 11"), encoding="utf-8")
     h.main(["save", "途中", "--wip"])
-    assert "make.py.txt" in capsys.readouterr().out
-    next_talk(tmp_path, monkeypatch, 1, "book.xlsx", "spec.md", "history_pack.txt", "make.py.txt")
+    assert "残す場所へ" not in capsys.readouterr().out
+    next_talk(tmp_path, monkeypatch, 1, "book.xlsx", "history_pack.txt")      # 設計書とコードは、まとめに入っている
     assert h.main(["impact"]) == 0 and "10 → 11" in capsys.readouterr().out
 
 
@@ -2079,3 +2079,105 @@ def test_pack_leaves_out_old_versions_but_keeps_the_base(proj, tmp_path, monkeyp
     assert h.main(["restore", "3"]) == 1 and "入れていない古い版" in capsys.readouterr().err
     assert h.main(["restore", "9"]) == 0
     assert not list(Path(".").glob("*.gz"))
+
+
+@needs_office
+def test_done_does_the_rest_in_one_go(proj, tmp_path, monkeypatch, capsys):
+    edit(入力_B2=20)
+    capsys.readouterr()
+    assert h.main(["done", "基準値を変えた"]) == 0
+    out = capsys.readouterr().out
+    assert "できた（版 2）" in out and "入力!B2: 10 → 20" in out and "605 → 616" in out and "2 個は、入力が変わったか" in out
+    assert "残すファイル" in out and ": book.xlsx、history_pack.txt" in out
+    text = Path("spec.md").read_text(encoding="utf-8")
+    assert "- 確認: 集計!B8 = 560" in text and "まとめ!B1 = 616" in text
+    next_talk(tmp_path, monkeypatch, 1, "book.xlsx", "history_pack.txt")
+    assert h.main(["done", "何もしていない"]) == 0 and "変わっていない" in capsys.readouterr().out
+    assert Path("spec.md").read_text(encoding="utf-8") == text
+
+
+@needs_office
+def test_done_stops_when_a_formula_moves_a_known_number_until_it_is_ok(proj, capsys):
+    edit(集計_B8="=SUM(B2:B5)")
+    capsys.readouterr()
+    assert h.main(["done", "範囲を変えた"]) == 1
+    out = capsys.readouterr().out
+    assert "✕ 覚えている数字が変わった: 集計!B8" in out and "550 → 300" in out and "ok 集計!B8" in out
+    assert h.main(["ok", "集計!B8", "まとめ!B1"]) == 0 and h.main(["done", "範囲を変えた"]) == 0
+    assert "- 確認: 集計!B8 = 300" in Path("spec.md").read_text(encoding="utf-8")
+
+
+@needs_office
+def test_done_warns_about_the_old_number_left_in_formulas(proj, capsys):
+    edit(入力_E1=0.05, 集計_D2="=B2*入力!E1", 集計_D3="=B3*0.05", 集計_D4="=B4*0.95")
+    assert h.main(["done", "率を足した"]) == 0
+    edit(入力_E1=0.08)
+    capsys.readouterr()
+    assert h.main(["done", "率を変えた"]) == 0
+    assert "変える前の数が、式の中に直接残っている: 0.05（集計!D3）、0.95（集計!D4）" in capsys.readouterr().out
+
+
+@needs_office
+def test_done_adds_new_sheets_and_moves_known_numbers(proj, capsys):
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb.create_sheet("新しい")["A1"] = "=集計!B8*2"
+    wb.save("book.xlsx")
+    assert h.main(["done", "シートを足した"]) == 0
+    assert "## R4 新しい" in Path("spec.md").read_text(encoding="utf-8")
+    insert_row("集計", 8)
+    capsys.readouterr()
+    assert h.main(["done", "行を足した"]) == 0, capsys.readouterr().out
+    assert "- 確認: 集計!B9 = 550" in Path("spec.md").read_text(encoding="utf-8")
+    wb = openpyxl.load_workbook("book.xlsx")
+    del wb["新しい"]
+    wb.save("book.xlsx")
+    assert h.main(["done", "シートを消した"]) == 1
+    assert h.main(["done", "シートを消した", "--removed-ok", "新しいシートはもう要らない"]) == 0
+    assert "新しい" not in [i.title for i in h.read_spec(Path("."))[1]]
+
+
+@needs_office
+def test_ok_refuses_errors_and_plain_cells(proj, capsys):
+    edit(まとめ_C1="=1/0")
+    for ref in ("まとめ!C1", "入力!B2", "まとめ!B1:B2", "何か"):
+        assert h.main(["ok", ref]) == 1
+
+
+@needs_office
+def test_split_code_is_found_by_cell_and_comes_back(tmp_path, monkeypatch, capsys):
+    import xlsx2py
+    monkeypatch.setattr(xlsx2py, "SPLIT", 100)
+    monkeypatch.chdir(tmp_path)
+    make()
+    assert xlsx2py.main(["book.xlsx", "make.py"]) == 0
+    assert "3 個へ分けた" in capsys.readouterr().out and Path("make_02_集計.py.txt").exists()
+    assert h.main(["init", "book.xlsx", "--py", "make.py"]) == 0
+    capsys.readouterr()
+    assert h.main(["brief", "--code", "集計!B8", "入力!B3"]) == 0
+    out = capsys.readouterr().out
+    assert "[make_02_集計.py.txt" in out and "=SUM(B2:B6)" in out and "[make_01_入力.py.txt" in out
+    x = Path("make_02_集計.py.txt")
+    x.write_text(x.read_text(encoding="utf-8").replace("=SUM(B2:B6)", "=SUM(B2:B5)"), encoding="utf-8")
+    assert h.main(["done", "範囲を変えた"]) == 0
+    assert openpyxl.load_workbook("book.xlsx")["集計"]["B8"].value == "=SUM(B2:B5)"
+    next_talk(tmp_path, monkeypatch, 1, "book.xlsx", "history_pack.txt")
+    assert h.main(["impact"]) == 0 and Path("make_02_集計.py").read_bytes() == Path("make_02_集計.py.txt").read_bytes()
+
+
+def test_remembered_numbers_can_always_be_read_back():
+    from types import SimpleNamespace
+    book = SimpleNamespace(sheets=["集計"], cells={})
+    for v in (30222192.9, 1.5e14 + 0.5, 2.5e17, 1e-7, 0.05, -1234.5678, 0.1 + 0.2, 12, "文字", "2026-01-05", True):
+        t = h.answer(("集計", 1, 1), v)
+        assert h.read_test(t) and h.run_test(t, {("集計", 1, 1): v}, book) is None, t
+        if isinstance(v, float) and abs(v) > 1e-3:
+            assert h.run_test(t, {("集計", 1, 1): v * 1.000001}, book), t
+
+
+@needs_office
+def test_done_asks_about_a_new_total(proj, capsys):
+    edit(まとめ_A5="合計", まとめ_B5="=集計!B8+100")
+    capsys.readouterr()
+    assert h.main(["done", "合計を足した"]) == 0
+    out = capsys.readouterr().out
+    assert "■ 本人に聞く" in out and "ok まとめ!B5" in out and "まとめ!B5（合計" in out
