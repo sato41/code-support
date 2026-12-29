@@ -20,18 +20,20 @@ START = int(os.environ.get("RANDOM_START", 0))
 CASES = [(kind, START + n * 100 + i) for i, kind in enumerate(rb.KINDS) for n in range(TRIALS)]
 
 
-def changed(model, kind):
-    for _ in range(50):
-        if new := model.change(kind):
-            return new
+def pair(seed, kind):
+    """(前のブック, 変えたブック)。その種類の変更を作れないブックなら、別のブックにする。"""
+    for k in range(5):
+        old = rb.Model(seed + k * 1_000_003)
+        for _ in range(50):
+            if new := old.change(kind):
+                return old, new
     raise AssertionError("変更を作れない")
 
 
 @pytest.mark.parametrize("kind,seed", [(k, s * 7 + j) for k, s in CASES for j in range(5)])
 def test_every_change_and_every_moved_result_is_found(tmp_path, monkeypatch, kind, seed):
     monkeypatch.chdir(tmp_path)
-    old = rb.Model(seed)
-    new = changed(old, kind)
+    old, new = pair(seed, kind)
     old.save("book.xlsx")
     assert h.main(["init", "book.xlsx"]) == 0
     new.save("book.xlsx")
@@ -47,8 +49,7 @@ def test_every_change_and_every_moved_result_is_found(tmp_path, monkeypatch, kin
 @pytest.mark.parametrize("kind,seed", CASES)
 def test_gate_stops_the_bad_and_passes_the_good(tmp_path, monkeypatch, capsys, kind, seed):
     monkeypatch.chdir(tmp_path)
-    old = rb.Model(seed)
-    new = changed(old, kind)
+    old, new = pair(seed, kind)
     old.save("book.xlsx")
     assert h.main(["init", "book.xlsx"]) == 0
     # 式のあるシートごとに、答えの分かっている値を1つ書く
@@ -156,8 +157,7 @@ def test_every_cell_is_on_some_page(tmp_path, monkeypatch, seed):
 def test_done_stops_the_bad_and_passes_the_good(tmp_path, monkeypatch, capsys, kind, seed):
     """done だけで進めたとき、壊れたものと、式の変更で動いた覚えた数字を止め、それ以外は通す。"""
     monkeypatch.chdir(tmp_path)
-    old = rb.Model(seed)
-    new = changed(old, kind)
+    old, new = pair(seed, kind)
     old.save("book.xlsx")
     assert h.main(["brief", "試す"]) == 0
     was, now = old.values(), new.values()
@@ -167,7 +167,9 @@ def test_done_stops_the_bad_and_passes_the_good(tmp_path, monkeypatch, capsys, k
     capsys.readouterr()
     code = h.main(["done", "変えた"])
     out = capsys.readouterr().out
-    if kind in ("式を値に", "グラフ", "割り算"):
+    if "前の版から変わっていない" in out:
+        assert code == 1 and was == now, out
+    elif kind in ("式を値に", "グラフ", "割り算"):
         assert code == 1, out
     elif kind in ("式", "名前") and was[c] != now[c]:
         assert code == 1 and "覚えている数字が変わった" in out, out

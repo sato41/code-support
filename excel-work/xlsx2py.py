@@ -574,27 +574,26 @@ def main(argv):
     except (OSError, KeyError, zipfile.BadZipFile, InvalidFileException) as e:
         print(f"止めた: {src} を開けない（.xls は先に Excel で .xlsx に保存する）: {str(e).splitlines()[0]}", file=sys.stderr)
         return 1
-    try:
-        lost, parts = convert(src, dst)
-    except FileExistsError as e:
-        print(f"止めた: {e} は既にある。別の名前にするか、別の場所へ移してからやり直す", file=sys.stderr)
-        return 1
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp:                                              # 途中で切られても、確かめていないコードを残さない
+        draft = Path(tmp) / "code" / dst.name
+        draft.parent.mkdir()
+        lost, parts = convert(src, draft)
+        made = [x for y in (draft, *parts) for x in ([dst.with_name(y.name)] + ([dst.with_name(y.name + ".txt")] if text else []))]
+        if there := [x for x in made if x.exists()]:
+            print(f"止めた: {there[0]} は既にある。別の名前にするか、別の場所へ移してからやり直す", file=sys.stderr)
+            return 1
         out = os.path.join(tmp, "out.xlsx")
         # -I はユーザー単位で入れた openpyxl（pip install --user）を見ないので、いま使っている場所だけ足す
         boot = "import runpy, sys; sys.path.append(sys.argv.pop(1)); sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')"
-        run = subprocess.run([sys.executable, "-I", "-c", boot, str(Path(openpyxl.__file__).parents[1]), str(dst.resolve()), out], cwd=tmp, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        run = subprocess.run([sys.executable, "-I", "-c", boot, str(Path(openpyxl.__file__).parents[1]), str(draft), out], cwd=tmp, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if run.returncode:
             print(run.stderr[-2000:])
-            for x in (dst, *parts):
-                x.unlink()
-            pass                                                                    # いま作ったもの。残すと、やり直しが「既にある」で止まる
-            print("出てきたコードが動かなかった（作った .py は消した）")
+            print("出てきたコードが動かなかった（作った .py は残していない）")
             return 1
         bad = diff(src, out)
-    if text:
-        for x in (dst, *parts):
-            x.with_name(x.name + ".txt").write_bytes(x.read_bytes())
+        for x in (draft, *parts):
+            for name in [x.name] + ([x.name + ".txt"] if text else []):
+                dst.with_name(name).write_bytes(x.read_bytes())
     print(f"作った: {dst}（{len(dst.read_text(encoding='utf-8').splitlines())} 行・{dst.stat().st_size // 1024} KB）")
     if parts:
         print(f"大きいので、シートごとに {len(parts)} 個へ分けた: {parts[0].name} など")
