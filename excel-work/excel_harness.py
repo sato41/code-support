@@ -2114,8 +2114,7 @@ def not_followed(old: Book, new: Book, ch: dict[Cell, tuple]) -> tuple[list[tupl
         table = next((t for t in tables if t[0] <= b[2] <= t[1]), None)
         if not table:
             continue
-        if same_rows(s, b[1], b[3], table[0], table[1]):
-            continue
+        same = same_rows(s, b[1], b[3], table[0], table[1])      # 中身は前のままか、並べ替えただけ
         rows, weak_r = table[2], table[3]
         r = [x for x in range(b[1], min(b[3], b[1] + 5000) + 1) if x in rows and x not in weak_r]
         k = [x for x in range(b[2], b[4] + 1) if x in cols and x not in weak_c]
@@ -2127,7 +2126,9 @@ def not_followed(old: Book, new: Book, ch: dict[Cell, tuple]) -> tuple[list[tupl
                 to = b
         if to[1:3] == b[1:3] and to[4] == b[4] and to[3] != b[3] and kind != "結合" and not new.pick_some([(s, b[3] + 1, b[2], max(to[3], b[3]), b[4])], 1) and not old.pick_some([(s, b[3], b[2], b[3], b[4])], 1):
             continue      # 余裕を持たせた範囲で、今も全部入っている
-        if (kind, to) in now_:      # 移った先に、もう付いている
+        if same:
+            to = b
+        if to != b and (kind, to) in now_:      # 移った先に、もう付いている
             continue
         if to != b and (kind != "印刷範囲" or to[3] > b[3] or to[4] > b[4]):
             moved.append(([(s, b[1], b[2])], f"行や列を足して中身が {box_text(to)} へ移ったのに、{'印刷' if kind == '印刷範囲' else kind + 'の'}範囲は {box_text(b)} のまま。直さなくてよいか"))
@@ -2135,6 +2136,8 @@ def not_followed(old: Book, new: Book, ch: dict[Cell, tuple]) -> tuple[list[tupl
         came = set(rows.values())
         x, y = [(s, n, b[2]) for n in (b[3] + 1, b[3])]
         if kind not in ("印刷範囲", "結合") and b[3] > b[1] and b[3] + 1 not in came and x in new.cells and y in new.cells and (is_number(new.cells[x]) or x in new.formulas) == (is_number(new.cells[y]) or y in new.formulas):
+            grown.append(f"{kind} {box_text(b)}")
+        elif kind == "印刷範囲" and b[3] + 1 not in came and old.pick_some([(s, b[3], b[2], b[3], b[4])], 1) and new.pick_some([(s, b[3] + 1, b[2], b[3] + 1, b[4])], 1):
             grown.append(f"{kind} {box_text(b)}")
     return moved[:6], grown
 
@@ -3121,7 +3124,7 @@ def ok(p: Project, book: Book, refs: list[str], was: str | None = None) -> int:
         items = read_spec(p.root)[1]      # 1つ書くたびに読み直す
         mine = [(i, t) for i in items for t in i.tests if read_test(t)]
         asked = next((parse_ref(x["was"], None)[:3] for x in (w or {}).get("asked", []) if x.get("was") and x["cell"] == cell_name(c)), None) if c else None
-        olds = hits if was else [(i, t) for i, t in mine if asked and base_of(p, t)[0] == asked] or [(i, t) for i, t in mine if c in (where_now(p, book, gone, t), read_test(t)[0][:3])]
+        olds = hits if was else [(i, t) for i, t in mine if asked and base_of(p, t)[0] == asked] or [(i, t) for i, t in mine if where_now(p, book, gone, t) == c]
         moving = [x for x in [c, *book.upstream([c])] if x in book.formulas and VOLATILE.search(book.formulas[x])] if c in book.formulas else []
         if asked and olds and (moving or c not in book.formulas):      # 聞いた数字が、覚えておけないものに変わっていた
             set_answer(p.root, olds[0][0].id, olds[0][1], "")
@@ -3578,6 +3581,12 @@ def unsure(old: Book, new: Book, c: Cell) -> bool:
     return c[1] in weak and not row_name(old, c)
 
 
+def slid_name(old: Book, new: Book, key: tuple) -> bool:
+    """名前の定義が指すセルが、行や列と一緒にずれただけか。"""
+    a, b = (parse_ref(str(x.names.get(key) or "").lstrip("=").replace("$", ""), None) for x in (old, new))
+    return bool(a and b and a[1:3] == a[3:5] and b[1:3] == b[3:5] and old.cells.get(a[:3]) == new.cells.get(b[:3]) and went_to(old, new, a[:3])[0] == b[:3])
+
+
 def moved_away(old: Book, new: Book, vals: dict, a: Cell, b: Cell, prior) -> str:
     """名前が変わった数字について、前と今の名前と、移り先の候補を伝える文。"""
     at = a if a[0] in old.sheets else (renamed_sheets(old, new).get(a[0], a[0]), *a[1:])
@@ -3621,6 +3630,8 @@ def renamed(old: Book, new: Book, a: Cell, b: Cell) -> bool:
         a = (renamed_sheets(old, new).get(a[0], a[0]), *a[1:])
     if len(named_at(old, a[0], row_name(old, a))) > 1 and row_name(old, a) == row_name(new, b) and (full := names_left(old, a)) != (now := names_left(new, b)) and full[:2] != now[:2]:
         return True
+    if label(old, a) == label(new, b) != "":
+        return False
     for name, k in ((row_name, 1), (head_name, 2)):
         x, y = name(old, a), name(new, b)
         if x and x != y and not any(at[k] == a[k] for at in named_at(old, a[0], y)):
@@ -3857,7 +3868,8 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
         new_only = [c for c, (a, b) in ch.items() if a is None and isinstance(b, (int, float)) and not isinstance(b, bool) and c not in book.used and (c[0], c[1] - 1, c[2]) in book.used and c not in unseen]
         if new_only:
             warn.append(f"足した値を、どの式も見ていない: {some(new_only)}。計算の行を足し忘れていないかを見る")
-    if behind := left_behind(old, book, ch, gone):
+    here_ = came_from(old, book, {c[0] for c in gone})
+    if behind := {c: x for c, x in left_behind(old, book, ch, gone).items() if here_.get(c, c) == c}:
         text = f"中身が移ったのに、元の場所を見たままの式 {len(behind)} 個: " + "、".join(f"{a1(c)}（{a1(x)} は {a1(gone[x])} へ移った）" for c, x in sorted(behind.items())[:4])
         if easy:
             doubts.append((sorted(behind), text + "。見る場所を直さなくてよいか"))
@@ -4110,7 +4122,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
                     if easy and parsed and parsed[1] == "=":
                         mine, was_at = cell[:3], base_of(p, t)[0]
                         near = {c for c in {mine, *book.upstream([mine]), *old.upstream([was_at])} if c in ch}
-                        names_ = {k for k in old.names.keys() | book.names.keys() if old.names.get(k) != book.names.get(k) and not longer(old.names.get(k), book.names.get(k), ch)}
+                        names_ = {k for k in old.names.keys() | book.names.keys() if old.names.get(k) != book.names.get(k) and not longer(old.names.get(k), book.names.get(k), ch) and not slid_name(old, book, k)}
                         result = plain_result(vals.get(mine))
                         other = renamed(old, book, was_at, mine)
                         prior = as_value(parsed[2]) if countable(result) else None
@@ -4135,7 +4147,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
                                 ng.append(f"覚えている数字 {at}{label(book, mine)} が無くなったか、数字でなくなった（{short(parsed[2], 30)} → {result_text(result)}）。間違いなら直す。"
                                           f"別の場所へ移したなら ok 新しい場所 --from {cell_name(was_at)}{same_value(parsed)}。もう要らないと本人が言ったなら done に --removed-ok \"{a1(was_at)} はもう要らない\" を付ける（ほかの了承と一緒のときも、この番地を入れる）")
                             continue
-                        if calm and not ng and not names_ and not other and not unsure(old, book, was_at) and routine(old, book, (near if was_at in book.cells else near - {was_at}) | {mine}, gone, ch):
+                        if calm and len(ng) == len(p.asked) and not any(x["about"] for x in p.asked) and not names_ and not other and not unsure(old, book, was_at) and routine(old, book, (near if was_at in book.cells else near - {was_at}) | {mine}, gone, ch):
                             p.rewrite.append((i.id, t, answer(mine, result)))      # 行を足して範囲を伸ばしただけ
                             continue
                         ng.append(f"覚えている数字が変わった: {at}{label(book, mine)} {short(parsed[2], 30)} → {result_text(result)}。{why}。"
@@ -4861,6 +4873,7 @@ def init(root: Path, name: str, py: str | None) -> int:
 def command(a: argparse.Namespace) -> int:
     root = Path.cwd()
     keep_tools(root)
+    had = (root / f"{HISTORY}_state.json").exists()
     read_pack(root)
     if a.cmd == "init":
         return init(root, a.book, a.py)
@@ -4882,6 +4895,9 @@ def command(a: argparse.Namespace) -> int:
     if a.cmd == "done" and not p.state.get("hand") and not p.source and not p.state.get("old_book") and p.book_path.exists() and zipfile.is_zipfile(p.book_path) and not by_openpyxl(p.book_path) \
             and digest(p.book_path.read_bytes()) not in {v["files"].get(p.state["book"]) for v in p.state["versions"]}:
         p.find_old()
+    if a.cmd in ("brief", "log") and not had and not p.source and p.book_path.exists() and zipfile.is_zipfile(p.book_path) and by_openpyxl(p.book_path) \
+            and digest(p.book_path.read_bytes()) not in {v["files"].get(p.state["book"]) for v in p.state["versions"]}:
+        print(f"注意: {HISTORY}_{PACK} が、このブックより古いかもしれない（AI が保存したブックなのに、どの版とも違う。履歴の最新は版 {p.version()['n']}）。新しい {HISTORY}_{PACK} が残る場所にあれば、渡し直す。無ければ、このまま続けてよい\n")
     if a.cmd in ("brief", "log") and p.note_hand() and a.cmd == "log":
         print("本人が Excel で保存し直したブックを控えた（図形・グラフ・色などの直しは、次の done で落とさない）\n")
     if a.cmd in ("brief", "log") and p.state.get("hand") and (n := p.state.get("old_book")):

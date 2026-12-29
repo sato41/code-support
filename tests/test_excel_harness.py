@@ -4363,3 +4363,98 @@ def test_table_formula_follows_a_renamed_heading(tmp_path, monkeypatch):
     with zipfile.ZipFile("book.xlsx") as z:
         x = z.read("xl/tables/table1.xml").decode()
     assert "[個数]]*" in x and "[数]" not in x and "[価]" in x
+
+
+@needs_office
+@pytest.mark.parametrize("n", [1, 5])
+def test_ranges_that_do_not_reach_rows_added_at_the_end(tmp_path, monkeypatch, capsys, n):
+    from openpyxl.chart import LineChart, Reference
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.styles import PatternFill
+    from openpyxl.worksheet.datavalidation import DataValidation
+    from openpyxl.worksheet.table import Table
+    monkeypatch.chdir(tmp_path)
+
+    def make_(k, reach):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "月別"
+        ws.append(["月", "額", "数"])
+        for r in range(1, k + 1):
+            ws.append([f"{r}月", 1000 + r * 10, 30 + r])
+        wb.create_sheet("計")["B1"] = f"=SUM(月別!B2:B{k + 1})"
+        chart = LineChart()
+        chart.add_data(Reference(ws, min_col=2, min_row=2, max_row=reach + 1))
+        ws.add_chart(chart, "H2")
+        ws.conditional_formatting.add(f"B2:B{reach + 1}", CellIsRule(operator="greaterThan", formula=["1030"], fill=PatternFill(bgColor="FF0000")))
+        dv = DataValidation(type="whole", operator="greaterThan", formula1="0")
+        dv.add(f"C2:C{reach + 1}")
+        ws.add_data_validation(dv)
+        ws.print_area = f"A1:C{reach + 1}"
+        ws.add_table(Table(displayName="一覧", ref=f"A1:C{reach + 1}"))
+        wb.save("book.xlsx")
+    make_(6, 6)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "計!B1"]) == 0
+    make_(6 + n, 6)
+    capsys.readouterr()
+    h.main(["done", "月を足した"])
+    out = capsys.readouterr().out
+    line = next(x for x in out.splitlines() if "足した行に、範囲が届いていない" in x)
+    assert all(k in line for k in ("グラフ", "条件付き書式", "入力規則", "印刷範囲", "テーブル")), out
+    make_(6 + n, 6 + n)
+    capsys.readouterr()
+    assert h.main(["done", "範囲も広げた"]) == 0 and "届いていない" not in capsys.readouterr().out
+
+
+@needs_office
+def test_total_below_the_details_is_updated_quietly(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def cells(rows):
+        n = len(rows) + 2
+        out = {"精算!A1": "日付", "精算!B1": "区間", "精算!C1": "額"}
+        for r, (a, b, c) in enumerate(rows, 2):
+            out.update({f"精算!A{r}": a, f"精算!B{r}": b, f"精算!C{r}": c})
+        return {**out, f"精算!A{n}": "小計", f"精算!C{n}": f"=SUM(C2:C{n - 1})", f"精算!A{n + 2}": "まとめ", f"精算!A{n + 3}": "交通費", f"精算!B{n + 3}": f"=C{n}", f"精算!A{n + 4}": "日当", f"精算!B{n + 4}": 3000,
+                f"精算!A{n + 5}": "合計", f"精算!B{n + 5}": f"=SUM(B{n + 3}:B{n + 4})"}
+    rows = [("1日", "東京-名古屋", 11000), ("2日", "名古屋-岐阜", 470)]
+    write_book(cells(rows))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "精算!B9"]) == 0
+    write_book(cells([*rows, ("3日", "横浜-鎌倉", 350)]))
+    capsys.readouterr()
+    code, out = h.main(["done", "1行足した"]), capsys.readouterr().out
+    assert code == 0 and remembered() == ["精算!B10 = 14820"], out
+
+
+@needs_office
+def test_old_history_with_a_newer_book_is_noticed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    assert h.main(["brief", "x"]) == 0
+    old = Path("history_pack.txt").read_bytes()
+    for k in (11, 12):
+        write_book({**bill(ITEMS), "明細!C2": k})
+        assert h.main(["done", f"{k} にした"]) == 0
+    new, book = Path("history_pack.txt").read_bytes(), Path("book.xlsx").read_bytes()
+    for name, pack in (("古い", old), ("新しい", new)):
+        (tmp_path / name).mkdir()
+        monkeypatch.chdir(tmp_path / name)
+        Path("book.xlsx").write_bytes(book)
+        Path("history_pack.txt").write_bytes(pack)
+        capsys.readouterr()
+        assert h.main(["log"]) == 0
+        assert ("このブックより古いかもしれない" in capsys.readouterr().out) == (name == "古い")
+
+
+@needs_office
+@pytest.mark.parametrize("cells", [["明細!D6"], ["明細!D6", "明細!D7"], ["明細!D7", "明細!D6"], ["明細!D8", "明細!D6", "明細!D7"]])
+def test_ok_in_any_order_keeps_all_known_numbers(tmp_path, monkeypatch, capsys, cells):
+    monkeypatch.chdir(tmp_path)
+    write_book(with_extras(ITEMS))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "明細!D5", "明細!D6", "明細!D7"]) == 0
+    write_book(with_extras([*ITEMS, ("新", 5, 50)], 0.2))
+    assert h.main(["done", "1行足して率も変えた"]) == 1
+    h.main(["ok", *cells])
+    if h.Project(tmp_path).state.get("waiting"):
+        assert h.main(["ok", *h.Project(tmp_path).state["waiting"]["cells"].split()]) == 0, capsys.readouterr().out
+    assert remembered() == ["明細!D6 = 390", "明細!D7 = 78", "明細!D8 = 468"]
