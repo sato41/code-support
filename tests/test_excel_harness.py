@@ -3,6 +3,7 @@ import html
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 import zipfile
 from pathlib import Path
@@ -2653,6 +2654,7 @@ SCENES = {
                     {**bill(ITEMS), "明細!B3": "-", "明細!D4": 90, "明細!B5": "=SUM(B2:B4)", "明細!D3": 40}, "聞く"),
     "条件を何セルかで渡す集計": ({**{f"表!A{r}": "abcd"[r % 4] for r in range(2, 10)}, **{f"表!B{r}": r for r in range(2, 10)}, "表!E2": "a", "表!E3": "b", "計!A1": "合計", "計!B1": "=SUMPRODUCT(SUMIFS(表!B2:B9,表!A2:A9,表!E2:E3))"}, "計!B1",
                      {**{f"表!A{r}": "abcd"[r % 4] for r in range(2, 11)}, **{f"表!B{r}": r for r in range(2, 11)}, "表!E2": "a", "表!E3": "b", "計!A1": "合計", "計!B1": "=SUMPRODUCT(SUMIFS(表!B2:B10,表!A2:A10,表!E2:E3))"}, "通る"),
+    "全角かっこのシート名": ({"表（込み）!A1": "数", "表（込み）!B1": 10, "表（込み）!A2": "計", "表（込み）!B2": "=B1*2"}, "表（込み）!B2", {"表（込み）!A1": "数", "表（込み）!B1": 20, "表（込み）!A2": "計", "表（込み）!B2": "=B1*2"}, "通る"),
     "例外の行の率をつぶす": ({**{f"計!A{r}": r * 100 for r in (2, 3, 4)}, "計!C2": "=A2*0.1", "計!C3": "=A3*0.1", "計!C4": "=A4*0.08", "計!C5": "=SUM(C2:C4)"}, "計!C5",
                  {**{f"計!A{r}": r * 100 for r in (2, 3, 4)}, "計!C2": "=A2*0.1", "計!C3": "=A3*0.1", "計!C4": "=A4*0.1", "計!C5": "=SUM(C2:C4)"}, "聞く"),
     "合計の行まで範囲を伸ばす": ({**{f"記録!B{r}": r * 10 for r in range(2, 9)}, "記録!B9": "=SUM(B2:B8)", "計!B1": "=SUM(記録!B2:B8)"}, "計!B1",
@@ -3298,3 +3300,231 @@ def test_ok_before_done_says_it_is_not_finished(tmp_path, monkeypatch, capsys):
     write_book(bill([*ITEMS, ("新", 1, 1)]))
     capsys.readouterr()
     assert h.main(["ok", "明細!D6"]) == 0 and "まだ仕上がっていない" in capsys.readouterr().out
+
+
+def add_shapes(path, texts, app="Microsoft Excel"):
+    """1枚目のシートに、Excel が書く形のテキストボックスを足す。"""
+    import zipfile
+    main = "http://schemas.openxmlformats.org/drawingml/2006"
+    box = "".join(f'<xdr:twoCellAnchor><xdr:from><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{k * 4}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>8</xdr:col><xdr:colOff>0</xdr:colOff>'
+                  f'<xdr:row>{k * 4 + 3}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="{k + 2}" name="T{k}"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/>'
+                  f'<a:ext cx="900000" cy="400000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:p><a:r><a:t>{t}</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor>'
+                  for k, t in enumerate(texts))
+    with zipfile.ZipFile(path) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    files["docProps/app.xml"] = files["docProps/app.xml"].replace(b"Microsoft Excel Compatible / Openpyxl", app.encode())
+    if "xl/drawings/drawing1.xml" in files:
+        files["xl/drawings/drawing1.xml"] = re.sub(rb"</((?:\w+:)?wsDr)>", lambda m: re.sub("<xdr:twoCellAnchor>", f'<xdr:twoCellAnchor xmlns:xdr="{main}/spreadsheetDrawing" xmlns:a="{main}/main">', box).encode() + m[0], files["xl/drawings/drawing1.xml"])
+    else:
+        files["xl/drawings/drawing1.xml"] = f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><xdr:wsDr xmlns:xdr="{main}/spreadsheetDrawing" xmlns:a="{main}/main">{box}</xdr:wsDr>'.encode()
+        files["xl/worksheets/_rels/sheet1.xml.rels"] = f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/drawing" Target="../drawings/drawing1.xml"/></Relationships>'.encode()
+        files["xl/worksheets/sheet1.xml"] = files["xl/worksheets/sheet1.xml"].replace(b"</worksheet>", f'<drawing xmlns:r="{rel}" r:id="rId1"/></worksheet>'.encode())
+        files["[Content_Types].xml"] = files["[Content_Types].xml"].replace(b"</Types>", b'<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>')
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, x in files.items():
+            z.writestr(n, x)
+
+
+@needs_office
+@pytest.mark.parametrize("chart", [False, True])
+def test_shapes_come_back_after_openpyxl(tmp_path, monkeypatch, capsys, chart):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    if chart:
+        from openpyxl.chart import BarChart, Reference
+        c = BarChart()
+        c.add_data(Reference(wb["明細"], min_col=4, min_row=1, max_row=4), titles_from_data=True)
+        wb["明細"].add_chart(c, "J20")
+    wb.save("book.xlsx")
+    add_shapes("book.xlsx", ["注意書き", "二つ目"])
+    assert h.parts(Path("book.xlsx"))["図形"] == 2 and h.main(["brief", "x"]) == 0
+    for k in (11, 12):
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["明細"]["C2"] = k
+        wb.save("book.xlsx")
+        assert h.parts(Path("book.xlsx"))["図形"] == 0
+        capsys.readouterr()
+        assert h.main(["done", "価を直した"]) == 0, capsys.readouterr().out
+        assert "図形 2 個を、前のブックから戻した" in capsys.readouterr().out
+        now = h.parts(Path("book.xlsx"))
+        assert now["図形"] == 2 and now["グラフ"] == int(chart)
+        openpyxl.load_workbook("book.xlsx")
+    subprocess.run([h.find_office(), f"-env:UserInstallation=file://{tmp_path}/lo", "--headless", "--convert-to", "fods", "book.xlsx"], capture_output=True, text=True)
+    text = Path("book.fods").read_text(encoding="utf-8")
+    assert "注意書き" in text and "二つ目" in text
+    add_shapes("book.xlsx", [])
+    wb = openpyxl.load_workbook("book.xlsx")      # 本人が Excel で消したものは、戻さない
+    wb["明細"]["C2"] = 13
+    wb.save("book.xlsx")
+    add_shapes("book.xlsx", [])
+    assert h.main(["done", "本人の変更"]) == 1 and h.parts(Path("book.xlsx"))["図形"] == 0
+
+
+@needs_office
+def test_partly_coloured_text_is_kept(tmp_path, monkeypatch, capsys):
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["F1"] = CellRichText("必ず ", TextBlock(InlineFont(color="FFFF0000", b=True), "期限まで"), " に出す")
+    wb.save("book.xlsx")
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    assert wb["明細"]["F1"].value == "必ず 期限まで に出す"
+    wb["明細"]["C2"] = 11
+    wb.save("book.xlsx")
+    assert h.main(["done", "価を直した"]) == 0
+    got = openpyxl.load_workbook("book.xlsx", rich_text=True)["明細"]["F1"].value
+    assert isinstance(got, CellRichText) and got[1].font.color.rgb == "FFFF0000" and str(got) == "必ず 期限まで に出す"
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["F1"] = "必ず " + "期限まで に出す"      # 普通の文字で書き直した
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    h.main(["done", "書き直した"])
+    assert "色や太字が消えた: 明細!F1" in capsys.readouterr().out
+
+
+@needs_office
+def test_second_book_in_the_folder_is_refused(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    shutil.copyfile("book.xlsx", "別.xlsx")
+    assert h.main(["--book", "book.xlsx", "brief", "x"]) == 0 and h.main(["--book", "book.xlsx", "log"]) == 0
+    assert h.main(["--book", "別.xlsx", "done", "直した"]) == 1
+    assert "管理しているのは book.xlsx で、別.xlsx ではない" in capsys.readouterr().err
+
+
+@needs_office
+def test_emptied_sheet_passes_with_permission(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({**bill(ITEMS), "貼り付け!A1": 1, "貼り付け!A2": 2})
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["貼り付け"].delete_rows(1, 5)
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "空にした"]) == 1 and "中身が全部消えた" in capsys.readouterr().out
+    assert h.main(["done", "空にした", "--removed-ok", "貼り付けの中身はもう要らない"]) == 0, capsys.readouterr().out
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["C2"] = 12
+    wb.save("book.xlsx")
+    assert h.main(["done", "そのあとの直し"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+@pytest.mark.parametrize("order", [(5, 6, 7), (7, 6, 5)])
+@pytest.mark.parametrize("after", [False, True])
+def test_moving_known_numbers_one_after_another(tmp_path, monkeypatch, capsys, order, after):
+    monkeypatch.chdir(tmp_path)
+    write_book(with_extras(ITEMS))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "明細!D5", "明細!D6", "明細!D7"]) == 0
+    write_book(with_extras([*ITEMS, ("新", 1, 1)]))
+    if after:
+        assert h.main(["done", "1行足した"]) == 0
+    for r in order:
+        h.main(["ok", f"明細!D{r + 1}", "--from", f"明細!D{r}"])
+    if not after:
+        assert h.main(["done", "1行足した"]) == 0
+    assert remembered() == ["明細!D6 = 141", "明細!D7 = 14.1", "明細!D8 = 155.1"]
+
+
+def two_tables(side, n=3, m=5, name="計", sheet="家計"):
+    """収入の表と支出の表。side なら支出は右、そうでなければ下。"""
+    out = {"家計!A1": "収入", "家計!B1": "額", **{f"家計!A{r}": f"収{r}" for r in range(2, n + 2)}, **{f"家計!B{r}": r * 100 for r in range(2, n + 2)}, f"家計!A{n + 2}": name, f"家計!B{n + 2}": f"=SUM(B2:B{n + 1})"}
+    a, b, top = ("D", "E", 1) if side else ("A", "B", n + 4)
+    if sheet != "家計":
+        a, b, top = "A", "B", 1
+    out.update({f"{sheet}!{a}{top}": "支出", f"{sheet}!{b}{top}": "額", **{f"{sheet}!{a}{top + r}": f"支{r}" for r in range(1, m + 1)}, **{f"{sheet}!{b}{top + r}": r * 7 for r in range(1, m + 1)},
+                f"{sheet}!{a}{top + m + 1}": name, f"{sheet}!{b}{top + m + 1}": f"=SUM({b}{top + 1}:{b}{top + m})"})
+    return out
+
+
+@needs_office
+@pytest.mark.parametrize("m", [2, 5, 9])
+@pytest.mark.parametrize("name", ["計", None])
+@pytest.mark.parametrize("back", [False, True])
+def test_table_moved_beside_the_other(tmp_path, monkeypatch, capsys, m, name, back):
+    monkeypatch.chdir(tmp_path)
+
+    def cells(side):
+        got = two_tables(side, m=m, name=name or "計")
+        if not name:
+            got = {k: ("支出計" if v == "計" and k != "家計!A5" else "収入計" if v == "計" else v) for k, v in got.items()}
+        return got
+    below, beside = f"家計!B{7 + m + 1}", f"家計!E{m + 2}"
+    was, now = (beside, below) if back else (below, beside)
+    write_book(cells(back))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "家計!B5", was]) == 0
+    write_book(cells(not back))
+    capsys.readouterr()
+    for _ in range(4):      # 画面の案内どおりに答えれば、終わる
+        if h.main(["done", "支出の表を動かした"]) == 0:
+            break
+        out = capsys.readouterr().out
+        for old_, new_ in re.findall(r"--from (\S+?)（前と同じ値の式: (\S+?)（", out):
+            assert h.main(["ok", new_, "--from", old_]) == 0, out
+        if "よいと言ったら ok " in out and h.main(["ok", *asked_cells(out)]) == 0:
+            break
+    else:
+        raise AssertionError(out)
+    total = sum(r * 7 for r in range(1, m + 1))
+    assert remembered() == sorted(["家計!B5 = 900", f"{now} = {total}"])
+
+
+@needs_office
+def test_split_to_another_sheet_does_not_mix_the_totals(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(two_tables(False))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "家計!B5", "家計!B13"]) == 0
+    write_book(two_tables(False, sheet="支出"))
+    capsys.readouterr()
+    assert h.main(["done", "支出を別のシートにした"]) == 1
+    out = capsys.readouterr().out
+    assert "支出!B7" in out and "--from 家計!B13" in out and "ok 家計!B5" not in out, out
+    assert h.main(["ok", "支出!B7", "--from", "家計!B13"]) == 0 and h.main(["done", "支出を別のシートにした"]) == 0
+    assert remembered() == ["家計!B5 = 900", "支出!B7 = 105"]
+
+
+@needs_office
+@pytest.mark.parametrize("day", ["2026/11/1", "11/1", "11月1日"])
+def test_added_row_with_a_date_as_text_is_stopped(tmp_path, monkeypatch, capsys, day):
+    import datetime
+    monkeypatch.chdir(tmp_path)
+
+    def cells(days):
+        n = len(days) + 2
+        return {"記録!A1": "日", "記録!B1": "数", **{f"記録!A{r}": d for r, d in enumerate(days, 2)}, **{f"記録!B{r}": r for r in range(2, n)}, f"記録!A{n}": "合計", f"記録!B{n}": f"=SUM(B2:B{n - 1})"}
+    days = [datetime.date(2026, 10, k) for k in range(1, 6)]
+    write_book(cells(days))
+    assert h.main(["brief", "x"]) == 0
+    write_book(cells([*days, day, day]))
+    assert h.main(["done", "2行足した"]) == 1 and "文字として入っている: 記録!A7" in capsys.readouterr().out
+
+
+def test_renamed_pack_is_explained(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    assert h.main(["brief", "x"]) == 0
+    pack = Path("history_pack.txt").read_bytes()
+    for x in [*Path(".").glob("history_*"), Path("spec.md")]:
+        x.unlink()
+    Path("history_pack (1).txt").write_bytes(pack)
+    assert h.main(["brief", "続き"]) == 1 and "history_pack.txt という名前に直して" in capsys.readouterr().err
+
+
+def test_long_books_are_followed_quickly():
+    """範囲を見る式が1万あっても、影響先をたどるのに総当たりしない。"""
+    import time
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    for r in range(1, 10001):
+        ws.append([r, r, r, f"=SUM(A{r}:C{r})"])
+    path = Path(tempfile.mkdtemp()) / "x.xlsx"
+    wb.save(path)
+    book = h.Book(path)
+    start = time.time()
+    assert len(book.dependents({c for c in book.cells if c not in book.formulas})) == 10000
+    assert time.time() - start < 10

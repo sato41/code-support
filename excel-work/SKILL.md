@@ -15,7 +15,7 @@ done "何を変えたか"     点検・記録・保存まで済む。「でき�
 コマンド画面があれば、ブックのある場所で `python excel_harness.py.txt brief "…"`（`.txt` が付いていない名前でも、`python3` でも同じ）。
 
 **Python だけ使えるとき、または「ファイルが残る場所」と「Python が動く場所（`/mnt/data` など）」が別のとき:**
-道具（スキルのフォルダ）とブック（作業のフォルダ）は、別のフォルダにあってよい。Python に、ブック・同じ場所の `history_pack.txt`（あれば）・スキルのフォルダの `excel_harness.py.txt`（大きな改修なら `xlsx2py.py.txt` も）を渡し、次をそのまま動かす。道具がブックの場所へ集まる。直す作業も Python の中でする。
+1つのフォルダで管理するブックは1つ。別のブックは、別のフォルダに置く。道具（スキルのフォルダ）とブック（作業のフォルダ）は、別のフォルダにあってよい。Python に、ブック・同じ場所の `history_pack.txt`（あれば）・スキルのフォルダの `excel_harness.py.txt`（大きな改修なら `xlsx2py.py.txt` も）を渡し、次をそのまま動かす。道具がブックの場所へ集まる。直す作業も Python の中でする。
 ```python
 import subprocess, sys, glob, os, shutil
 BOOK = "ブック.xlsx"      # 直すブックの名前に変える
@@ -32,7 +32,7 @@ for t in ("excel_harness.py", "xlsx2py.py"):      # 道具を、ブックと同�
         shutil.copyfile(p, t); shutil.copyfile(p, t + ".txt")
 def run(*a):
     tool = "excel_harness.py" if os.path.exists("excel_harness.py") else "excel_harness.py.txt"
-    r = subprocess.run([sys.executable, tool, *a], capture_output=True, text=True, encoding="utf-8")
+    r = subprocess.run([sys.executable, tool, "--book", BOOK, *a], capture_output=True, text=True, encoding="utf-8")
     print(r.stdout, r.stderr, "終了コード", r.returncode)
 print(os.getcwd(), os.listdir("."))
 run("brief", "頼まれたことをそのまま書く")
