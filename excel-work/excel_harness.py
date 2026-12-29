@@ -25,6 +25,7 @@ Excel に書き込むのは --py の作り直しと restore だけ。そのと�
 from __future__ import annotations
 
 import argparse
+import base64
 import bisect
 import collections
 import datetime
@@ -33,6 +34,7 @@ import getpass
 import gzip
 import hashlib
 import html
+import io
 import json
 import math
 import os
@@ -102,9 +104,11 @@ WIP = "【途中・点検前】"
 MODULE = Path(__file__).name.split(".py")[0]
 TOOLS = {f"{MODULE}.py", f"{MODULE}.py.txt", "xlsx2py.py", "xlsx2py.py.txt"}      # 版に入れない道具
 BRIEF = "brief_"      # brief --files が書くファイルの名前の頭
+PACK = "pack.txt"      # 履歴を全部まとめた1つのファイル。作業場所が毎回空になる環境では、これだけを残せばよい
+PACK_LAST = 5      # まとめに入れる新しい版の数（最初の版と、最後の合格版は必ず入れる）
 OWN = (HISTORY + "_", BRIEF)      # 道具が作るファイル。版には入れない
-RESULTS = "results.json.gz"      # 最後の合格版の計算結果
-LATEST = "latest.json.gz"      # 最後に check したときの計算結果
+RESULTS = "results.json"      # 最後の合格版の計算結果
+LATEST = "latest.json"      # 最後に check したときの計算結果
 MADE = ("py_print", "built", "built_file")      # いまのブックを、どの .py から作ったか
 
 AGENTS = """# AI への決まり（excel_harness.py が作った。直してよい）
@@ -1138,6 +1142,8 @@ class Project:
             f = self.stored(n, name)
             if name.endswith(".py") and not f.exists():      # .py を保存できない環境で消えたもの。ブックの点検には要らないので、戻すときだけ止める
                 continue
+            if not f.exists() and self.at(PACK).exists() and v["n"] not in {x["n"] for x in self.state["versions"][-PACK_LAST:]}:
+                raise Stop(f"版 {v['n']} の写しは、まとめ（{self.shown}{PACK}）に入れていない古い版なので、ここには無い")
             if not f.exists() or digest(f.read_bytes()) != sha:
                 raise Stop(f"{f.relative_to(self.root).as_posix()} が保存したときと違う（書き換えられたか消えた）")
         return v
@@ -1224,10 +1230,16 @@ class Project:
     def base_book(self) -> Book:
         return Book(self.base())
 
+    def read_cells(self, name: str) -> dict:
+        path = self.at(name)
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(gzip.decompress(self.at(name + ".gz").read_bytes()))      # 前の版の道具が残したもの
+
     def results(self) -> dict[Cell, object] | None:
         """最後の合格版の計算結果（保存したときに残したもの）。無ければ None。"""
         try:
-            got = json.loads(gzip.decompress((self.at(RESULTS)).read_bytes()))
+            got = self.read_cells(RESULTS)
             return {(c[0], c[1], c[2]): v for c, v in got["cells"]} if got["book"] == digest(self.base().read_bytes()) else None
         except (OSError, ValueError, KeyError, EOFError):
             return None
@@ -1247,7 +1259,7 @@ class Project:
     def last_results(self) -> tuple[dict[Cell, object], str]:
         """今のブックを最後に check したときの計算結果。ブックがそのあと変わっていたら、最後の合格版の結果。"""
         try:
-            got = json.loads(gzip.decompress((self.at(LATEST)).read_bytes()))
+            got = self.read_cells(LATEST)
             if got["book"] == digest(self.book_path.read_bytes()):
                 return {(c[0], c[1], c[2]): v for c, v in got["cells"]}, "今の計算結果"
         except (OSError, ValueError, KeyError, EOFError):
@@ -1256,11 +1268,11 @@ class Project:
 
     def keep_latest(self, book: Book, vals: dict[Cell, object]) -> None:
         got = {"book": digest(self.book_path.read_bytes()), "cells": [(c, plain_result(vals.get(c))) for c in book.formulas]}
-        (self.at(LATEST)).write_bytes(gzip.compress(json.dumps(got, ensure_ascii=False).encode("utf-8"), 6))
+        self.at(LATEST).write_text(json.dumps(got, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     def keep_results(self, book: Book, vals: dict[Cell, object]) -> None:
         got = {"book": digest(self.base().read_bytes()), "cells": [(c, plain_result(vals.get(c))) for c in book.formulas]}
-        (self.at(RESULTS)).write_bytes(gzip.compress(json.dumps(got, ensure_ascii=False).encode("utf-8"), 6))
+        self.at(RESULTS).write_text(json.dumps(got, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     def save(self, message: str, kind: str, summary: list[str]) -> int:
         n = self.state["versions"][-1]["n"] + 1 if self.state["versions"] else 1
@@ -1596,13 +1608,14 @@ def values(path: Path, book: Book) -> tuple[dict[Cell, object] | None, str]:
                 wb.save(source)
                 wb.close()
             subprocess.run([office, f"-env:UserInstallation={(Path(tmp) / 'lo').as_uri()}", "--headless", "--convert-to", "xlsx",
-                            "--outdir", str(Path(tmp) / "out"), str(source)], capture_output=True, timeout=600)
+                            "--outdir", str(Path(tmp) / "out"), str(source)], capture_output=True, timeout=OFFICE_SECONDS)
             out = Path(tmp) / "out" / (path.stem + ".xlsx")
             if uncalculated(out):
                 return None, "LibreOffice が計算しなかった式がある。Excel で開いて上書き保存してから、もう一度 check する"
             return read(out), "LibreOffice の計算結果"
     except (OSError, subprocess.TimeoutExpired, zipfile.BadZipFile) as e:
-        return None, f"LibreOffice で計算できない（{type(e).__name__}）。Excel で開いて上書き保存してから、もう一度 check する"
+        return None, (f"LibreOffice の計算が {OFFICE_SECONDS} 秒で終わらない（長く待てる環境なら、環境変数 EXCEL_HARNESS_OFFICE_SECONDS を増やす）。" if isinstance(e, subprocess.TimeoutExpired)
+                      else f"LibreOffice で計算できない（{type(e).__name__}）。") + f"Excel で開いて上書き保存してから、もう一度 check する"
 
 
 VOLATILE = re.compile(r"\b(?:TODAY|NOW|RAND|RANDBETWEEN|_xlfn\.RANDARRAY)\(", re.I)
@@ -2086,6 +2099,7 @@ def report(ng: list[str], un: list[str], warn: list[str]) -> int:
 
 
 # ---- AI に渡す材料 -------------------------------------------------------------
+OFFICE_SECONDS = int(os.environ.get("EXCEL_HARNESS_OFFICE_SECONDS", 90))      # 1回の実行が約120秒で切られる環境でも、理由を出して終われるように
 PAGE = 4000      # 1回に出す文字数の上限。AI の画面や道具が途中で切らないよう、短めにする（--max で変えられる）
 SAMPLE = 12      # 値だけの行がこれより長く続いたら、初めと終わりだけを出す
 
@@ -2447,6 +2461,82 @@ def write_files(p: Project, book: Book, rules: str, items: list[Item], ask: str,
 
 
 # ---- 操作 -------------------------------------------------------------------
+def write_pack(root: Path) -> Path | None:
+    """履歴を1つの文字のファイルにまとめる。同じ中身は1回だけ入れる。"""
+    state = root / f"{HISTORY}_state.json"
+    if not state.exists():
+        return None
+    got = json.loads(state.read_text(encoding="utf-8"))
+    ns = [v["n"] for v in got["versions"]]
+    passed = [v["n"] for v in got["versions"] if v["kind"] != WIP]
+    keep = {*ns[:1], *ns[-PACK_LAST:], *passed[-1:]}
+    files, data = {}, {}
+    for x in sorted(root.glob(f"{HISTORY}_*")):
+        name = x.name[len(HISTORY) + 1:]
+        m = re.match(r"(\d{4,})_", name)
+        if name == PACK or name.startswith(("replaced_", "tmp_")) or name.endswith(".tmp") or m and int(m[1]) not in keep:
+            continue
+        raw = x.read_bytes()
+        files[x.name] = digest(raw)
+        data[files[x.name]] = raw
+    if (guide := root / got["guide"]).exists():
+        raw = guide.read_bytes()
+        files[guide.name] = digest(raw)
+        data[files[guide.name]] = raw
+    box = io.BytesIO()
+    with zipfile.ZipFile(box, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("files.json", json.dumps(files, ensure_ascii=False))
+        for k, raw in data.items():
+            z.writestr(k, raw)
+    text = base64.b64encode(box.getvalue()).decode()
+    out, tmp = root / f"{HISTORY}_{PACK}", root / f"{HISTORY}_pack.tmp"
+    tmp.write_text(f"excel_harness の履歴のまとめ。中身を読んだり、書き写したり、直したりしない。ファイルごと保存する。\n{digest(text.encode())}\n{text}\n", encoding="utf-8")
+    tmp.replace(out)
+    return out
+
+
+def older_files(p: Project) -> str:
+    """今のファイルが、最新でない版の中身のままか（保存し忘れて、前のファイルを渡し直したときに起きる）。"""
+    last, out = p.state["versions"][-1], []
+    for name in (p.state["book"], SPEC):
+        path = p.root / name
+        sha = digest(path.read_bytes()) if path.exists() else None
+        if sha and sha != last["files"].get(name):
+            n = next((v["n"] for v in reversed(p.state["versions"][:-1]) if v["files"].get(name) == sha), None)
+            if n:
+                out.append(f"{name} は版 {n} の中身のまま")
+    return (f"注意: {'、'.join(out)}（最新は版 {last['n']}）。新しいほうを保存し忘れて、前のファイルを置いた可能性がある。"
+            f"わざとでなければ、直し始める前に restore {last['n']} で最新に戻す") if out else ""
+
+
+def read_pack(root: Path) -> None:
+    """履歴が無く、まとめだけがあるときに、履歴を戻す。今ある設計書やブックは上書きしない。"""
+    pack = root / f"{HISTORY}_{PACK}"
+    if not pack.exists() or (root / f"{HISTORY}_state.json").exists() or (root / HISTORY / "state.json").exists():
+        return
+    try:
+        _, sha, text = pack.read_text(encoding="utf-8").split("\n")[:3]
+        if digest(text.encode()) != sha:
+            raise ValueError
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(text))) as z:
+            files = json.loads(z.read("files.json"))
+            got = {name: z.read(k) for name, k in files.items() if Path(name).name == name}
+    except (ValueError, KeyError, zipfile.BadZipFile) as e:
+        raise Stop(f"{pack.name} が壊れている（途中で切れたか、書き写された）。元のファイルを、ファイルごと置き直す") from e
+    for name, raw in got.items():
+        if not (root / name).exists():
+            (root / name).write_bytes(raw)
+    print(f"{pack.name} から履歴を戻した（{len(got)} 個）", file=sys.stderr)
+
+
+def to_keep(root: Path) -> str:
+    """次も使うために残すファイル。"""
+    got = json.loads((root / f"{HISTORY}_state.json").read_text(encoding="utf-8"))
+    names = [got["book"], SPEC, f"{HISTORY}_{PACK}", *([f"{got['py']}.txt"] if got.get("py") else []), *sorted(x.name for x in root.glob("vba_*.txt"))]
+    return (f"残すファイル（作業場所 {root} は、次の会話で空になることがある。残る場所へ、この {len(names)} 個をファイルごと上書き保存する）: {'、'.join(names)}\n"
+            f"（ほかの {HISTORY}_… は {HISTORY}_{PACK} に入っているので、保存しなくてよい）")
+
+
 def keep_tools(root: Path) -> None:
     """道具そのものも .py と .py.txt の両方を残す（.py が保存されない環境で、次に使えるように）。動いているほうを正しいとみなす。"""
     me = Path(__file__).resolve()
@@ -2516,6 +2606,7 @@ def init(root: Path, name: str, py: str | None) -> int:
 def command(a: argparse.Namespace) -> int:
     root = Path.cwd()
     keep_tools(root)
+    read_pack(root)
     if a.cmd == "init":
         return init(root, a.book, a.py)
     if a.cmd == "brief" and not any((root / x).exists() for x in (f"{HISTORY}_state.json", f"{HISTORY}/state.json")):
@@ -2527,6 +2618,8 @@ def command(a: argparse.Namespace) -> int:
     if getattr(a, "removed_ok", None) is not None and len(a.removed_ok.strip()) < 3:
         raise Stop("--removed-ok には、なぜ減らしてよいかを本人の言葉で書く")
     p = Project(root)
+    if a.cmd in ("brief", "impact", "check", "save") and (old := older_files(p)):
+        print(old + "\n")
     if a.cmd not in ("log", "restore"):      # 正本が両方とも壊れていても、戻す命令は動くように
         p.sync_py()
     if a.cmd == "log":
@@ -2703,7 +2796,14 @@ def main(argv: list[str] | None = None) -> int:
     add("diff", (["old"], {"nargs": "?", "type": int}), (["new"], {"nargs": "?", "type": int}), (["--all"], {"action": "store_true"}))
     add("restore", (["version"], {"type": int}))
     try:
-        code = command(ap.parse_args(argv))
+        a = ap.parse_args(argv)
+        state = Path.cwd() / f"{HISTORY}_state.json"
+        started = state.exists()
+        code = command(a)
+        if state.exists() and (a.cmd in ("init", "confirm", "save", "restore", "check") or not started):
+            write_pack(Path.cwd())
+            if a.cmd in ("init", "save") or not started:
+                print("\n" + to_keep(Path.cwd()))
         sys.stdout.flush()
         return code
     except Stop as e:

@@ -22,6 +22,7 @@ AI に Excel（.xlsx）を作らせ、何度も直させても、壊れず、何
 - できるもの: `spec.md`（決まりと設計書）、`AGENTS.md`（AI への決まり。同名が既にあれば `AGENTS_excel.md`）、`history_…`（履歴）
 - 始めたら spec.md の「内容」と「確認」を埋め、直した項目を confirm する。始めた時点の中身は、正しいと確かめたものではない。
 - 履歴は、フォルダを作らずに、ブックと同じ場所に並べる（`history_0001_book.xlsx`、`history_0001_spec.md`、`history_LOG.md`、`history_state.json`、置き換え前の控え `history_replaced_日時_名前`）。手で書き換えない・消さない。前の版の道具で作った `history` フォルダがあれば、そのまま使い続ける。
+- 会話が変わると作業場所が空になる環境では、画面の「残すファイル」（ブック・`spec.md`・`history_pack.txt` など）だけを残せばよい。`history_pack.txt` に履歴がまとまっていて、次に道具を動かしたとき自動で戻る。入っているのは、最初の版・最後の合格版・新しい5版まで。
 - 名前が .py のファイルを保存できない環境のために、道具は .py と同じ中身の .py.txt を並べて残す（`作成.py.txt`、`excel_harness.py.txt`、履歴の `history_0001_作成.py.txt`）。.py が消えていれば .py.txt から戻す。.py.txt の .txt を手で取ってもよい。直すのはどちらか片方だけにする。両方を別々に直すと、選べないので止まる。
 - `.xls`・`.xlsm` は受け付けない。先に Excel で `.xlsx` に保存する。マクロは Alt+F11 で開いて、中身を `vba_名前.txt` に写す。
 

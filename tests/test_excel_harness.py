@@ -1415,7 +1415,7 @@ def test_changed_results_are_shown_and_kept(proj, capsys):
 @needs_office
 def test_results_are_compared_even_without_the_kept_file(proj, capsys):
     assert h.main(["save", "出発点"]) == 0
-    Path("history_results.json.gz").write_bytes(b"broken")
+    Path("history_results.json").write_bytes(b"broken")
     edit(入力_B2=20)
     capsys.readouterr()
     h.main(["check"])
@@ -1469,7 +1469,7 @@ def test_save_ends_with_the_version_and_names_the_base(proj, capsys):
     capsys.readouterr()
     assert h.main(["save", "値の更新"]) == 0
     out = capsys.readouterr().out
-    assert out.rstrip().splitlines()[-1].startswith("保存した: 版 2") and "始めたときの状態（正しさは未確認） → 今" in out
+    assert any(x.startswith("保存した: 版 2") for x in out.rstrip().splitlines()[-5:]) and "残すファイル" in out and "始めたときの状態（正しさは未確認） → 今" in out
     assert out.index("R3 まとめ") < out.index("R2 集計")      # 最後に見る項目が先
 
 
@@ -2010,3 +2010,72 @@ def test_start_writes_input_candidates_as_ranges(tmp_path, monkeypatch, capsys):
     assert "「入力の候補」が決まっていない項目 1 個: R1" in capsys.readouterr().out
     spec("- 入力の候補:", "- 入力:")
     assert h.read_spec(tmp_path)[1][0].inputs == [("入力", 2, 2, 6, 3)]
+
+
+KEEPS = {".xlsx", ".md", ".txt", ".json", ".csv"}      # 残る場所に保存できる名前（.py と .gz は断られる）
+
+
+def next_talk(tmp_path, monkeypatch, n, *names):
+    """会話が変わって作業場所が空になり、残したファイルだけを渡し直した状態。"""
+    new = tmp_path / f"talk{n}"
+    new.mkdir()
+    for x in names:
+        assert Path(x).suffix in KEEPS
+        shutil.copyfile(x, new / x)
+    monkeypatch.chdir(new)
+
+
+def test_history_comes_back_from_one_file_in_the_next_talk(proj, tmp_path, monkeypatch, capsys):
+    edit(入力_B2=20)
+    assert h.main(["save", "控え", "--wip"]) == 0
+    assert "残すファイル" in capsys.readouterr().out
+    before = {x.name: x.read_bytes() for x in Path(".").glob("history_*") if x.name != "history_pack.txt"}
+    next_talk(tmp_path, monkeypatch, 1, "book.xlsx", "spec.md", "history_pack.txt")
+    assert h.main(["log"]) == 0
+    got = capsys.readouterr()
+    assert "控え" in got.out and "履歴を戻した" in got.err
+    assert {x.name: x.read_bytes() for x in Path(".").glob("history_*") if x.name != "history_pack.txt"} == before and Path("AGENTS.md").exists()
+    assert h.main(["impact"]) == 0 and "10 → 20" in capsys.readouterr().out
+    assert h.main(["restore", "1"]) == 0
+
+
+def test_py_source_survives_the_next_talk(pyproj, tmp_path, monkeypatch, capsys):
+    Path("make.py").write_text(SMALL_PY.replace("= 10", "= 11"), encoding="utf-8")
+    h.main(["save", "途中", "--wip"])
+    assert "make.py.txt" in capsys.readouterr().out
+    next_talk(tmp_path, monkeypatch, 1, "book.xlsx", "spec.md", "history_pack.txt", "make.py.txt")
+    assert h.main(["impact"]) == 0 and "10 → 11" in capsys.readouterr().out
+
+
+def test_old_file_handed_over_again_is_told(proj, tmp_path, monkeypatch, capsys):
+    shutil.copyfile("book.xlsx", tmp_path / "old.xlsx")
+    edit(入力_B2=20)
+    h.main(["save", "新しい値", "--wip"])
+    shutil.copyfile(tmp_path / "old.xlsx", "book.xlsx")      # 新しいほうを保存し忘れた
+    next_talk(tmp_path, monkeypatch, 1, "book.xlsx", "spec.md", "history_pack.txt")
+    capsys.readouterr()
+    h.main(["brief", "続き"])
+    out = capsys.readouterr().out
+    assert "book.xlsx は版 1 の中身のまま（最新は版 2）" in out and "restore 2" in out
+    assert h.main(["restore", "2"]) == 0
+    assert openpyxl.load_workbook("book.xlsx")["入力"]["B2"].value == 20
+
+
+def test_broken_pack_is_refused_and_nothing_is_overwritten(proj, tmp_path, monkeypatch, capsys):
+    text = Path("history_pack.txt").read_text(encoding="utf-8")
+    Path("history_pack.txt").write_text(text[:3000], encoding="utf-8")
+    next_talk(tmp_path, monkeypatch, 1, "book.xlsx", "spec.md", "history_pack.txt")
+    assert h.main(["brief", "x"]) == 1
+    assert "壊れている" in capsys.readouterr().err and not Path("history_state.json").exists()
+
+
+def test_pack_leaves_out_old_versions_but_keeps_the_base(proj, tmp_path, monkeypatch, capsys):
+    for n in range(9):
+        edit(入力_B2=100 + n)
+        h.main(["save", f"控え{n}", "--wip"])
+    next_talk(tmp_path, monkeypatch, 1, "book.xlsx", "spec.md", "history_pack.txt")
+    assert h.main(["impact"]) == 0 and Path("history_0001_book.xlsx").exists() and not Path("history_0003_book.xlsx").exists()
+    capsys.readouterr()
+    assert h.main(["restore", "3"]) == 1 and "入れていない古い版" in capsys.readouterr().err
+    assert h.main(["restore", "9"]) == 0
+    assert not list(Path(".").glob("*.gz"))

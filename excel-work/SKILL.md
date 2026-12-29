@@ -12,18 +12,27 @@ description: Excel（.xlsx）を作る・直すときの手順と道具。変更
 python excel_harness.py brief "頼まれたことをそのまま書く"
 ```
 `excel_harness.py` が無く `excel_harness.py.txt` だけがあるときは、名前を変えずに `python excel_harness.py.txt brief "…"` と動かしてよい（このとき `.py` の写しも自動でできる）。
-コマンド画面が無く、Python だけ使えるなら、同じことをこう動かす（以後の命令も、この形に読み替える。`python` が無ければ `python3`）。
+### コマンド画面が無く Python だけ使えるとき、または「残る場所」と「Python の作業場所」が別のとき
+AI によっては、ファイルが残る場所（ワークスペースなど）と、Python が動く場所（`/mnt/data` など。会話が変わると空になることがある）が分かれている。**道具が見るのは、Python が動く場所のファイルだけ。**
+1. Python を動かすとき、残る場所から次を渡す: ブック、`excel_harness.py.txt`、あれば `spec.md`・`history_pack.txt`・`AGENTS.md`・`作成.py.txt`・`vba_….txt`。
+2. 次の形で動かす（以後の命令も、`run(…)` の中を変えるだけ）。
 ```python
-import os, sys
-os.chdir("ブックのある場所"); sys.path.insert(0, ".")
-if not os.path.exists("excel_harness.py"):      # .py.txt だけが残っているとき、.txt を取った写しを作る
-    import shutil; shutil.copyfile("excel_harness.py.txt", "excel_harness.py")
-import excel_harness
-excel_harness.main(["brief", "頼まれたことをそのまま書く"])
+import subprocess, sys, glob, os
+os.chdir(os.path.dirname(sorted(glob.glob("/mnt/data/**/excel_harness.py*", recursive=True))[-1]))      # 渡したファイルのある場所
+def run(*a):
+    r = subprocess.run([sys.executable, sorted(glob.glob("excel_harness.py*"))[-1], *a], capture_output=True, text=True, encoding="utf-8")
+    print(r.stdout, r.stderr, "終了コード", r.returncode)
+print(os.listdir("."))      # ブックと道具が別のフォルダにあれば、先に1か所へコピーする
+run("brief", "頼まれたことをそのまま書く")
 ```
-- 動いた証拠: 出力の最後が「―― 終わり（1/1 ページ）――」のような行（数字はブックで変わる）で、ブックと同じ場所に `history_state.json` と `spec.md` ができている。この2つを確かめ、最後の行を本人に見せてから先へ進む。
+3. **始めたら、Excel も `spec.md` も、Python の中で直す。** 残る場所の `spec.md` を編集用の道具で直しても、道具には見えない（直したら、もう一度渡し直す）。
+4. `init`・`save` の最後に「残すファイル」が出る。**そこに出たファイルを全部、残る場所へファイルごと上書き保存する。** 履歴は `history_pack.txt` の1つにまとまっている。次の会話では、それを渡すだけで履歴が自動で戻る。`history_pack.txt` の中身は読まない・書き写さない（途中で切れて壊れる）。
+5. 保存したら、残る場所の一覧を見せて、全部あることを本人に示す。保存できない形式（`.py`・`.gz` など）があれば、名前の最後に `.txt` を付ける。
+6. 1回の実行に時間の上限（約120秒など）がある環境では、命令を1回の実行に1つずつ動かす。時間切れになったら、もう一度同じ命令を動かしてよい。
+
+- 動いた証拠: 出力の最後が「―― 終わり（1/1 ページ）――」のような行（数字はブックで変わる）で、ブックと同じ場所に `history_state.json`・`history_pack.txt`・`spec.md` ができている。これを確かめ、最後の行を本人に見せてから先へ進む。
 - **名前が .py のファイルは、保存されずに消える環境がある。** 残したい .py は、名前の最後に .txt を付けて保存する（`作成.py.txt`）。使うときは .txt を取って .py に戻しても、付けたまま `python 作成.py.txt` と動かしてもよい。正本の 作成.py と道具は、`excel_harness.py` を動かすたびに .py と .py.txt の両方がそろい、.py が消えていれば .py.txt から戻る。自分で書いたほかの .py は、自分で .py.txt にして残す。
-- 終わるときは、ファイルの一覧を見て、`作成.py.txt`（.py が正本のとき）・`spec.md`・`history_state.json` があることを確かめる。
+- 終わるときは、画面の「残すファイル」に出たもの（ブック・`spec.md`・`history_pack.txt`、.py が正本なら `作成.py.txt`）が、残る場所に全部あることを一覧で確かめる。
 - 動かないとき（ファイルが無い、Python が使えないなど）: 直し始めずに、出たエラーをそのまま本人に見せる。動かしたふりをしない。
 - 頼みごとがまだ無く「SKILL.md を進めて」とだけ言われたとき（ブックは直さない）:
   1. `brief "まず中身を知る"` を動かし、出てきた項目を `brief --id R1` のように読む。
