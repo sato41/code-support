@@ -24,9 +24,9 @@ TOP = "/mnt/data"        # 渡したファイルが置かれる場所。違え�
 found = lambda name: sorted(glob.glob(f"{TOP}/**/{name}", recursive=True), key=lambda p: (p.count("/"), p))
 if not found(BOOK) or not found("excel_harness.py*"):
     sys.exit("渡したファイルが見つからない: " + ", ".join(found("*.*")[:50]))
-if not found("history_pack.txt") and not FIRST:
-    sys.exit("history_pack.txt が渡されていない。ブックと同じ場所にあれば一緒に渡す（無いまま続けると、前の履歴が消える）。本当に初めてなら FIRST = True にする")
 os.chdir(os.path.dirname(found(BOOK)[0]))
+if not FIRST and not os.path.exists("history_pack.txt"):
+    sys.exit("ブックと同じ場所に history_pack.txt が無い。残る場所にあれば、一緒に渡す（無いまま続けると、前の履歴が消える）。本当に初めてなら FIRST = True にする。見つかったもの: " + ", ".join(found("history_pack.txt")))
 for t in ("excel_harness.py", "xlsx2py.py"):      # 道具を、ブックと同じ場所に置く
     for p in [p for p in found(t + "*") if os.path.dirname(p) != os.getcwd()][:1]:
         shutil.copyfile(p, t); shutil.copyfile(p, t + ".txt")
@@ -37,8 +37,9 @@ def run(*a):
 print(os.getcwd(), os.listdir("."))
 run("brief", "頼まれたことをそのまま書く")
 ```
-**ファイルを渡し直すと、直したブックが前のものに戻る。** 直す・`done`・`ok` は、`run("brief", …)` の行を次のように変えて、1回の実行の中で続ける（1回に約120秒などの上限がある環境で、大きいブックなら、2回目からはファイルを渡さずに続きだけを動かす）。終わったら、すぐ「残すファイル」を保存する。
+**ファイルを渡し直すと、直したブックが前のものに戻る。** 直す・`done`・`ok` は、上のコードの最後の `run("brief", …)` を次に置き換え、1回の実行の中で続ける。終わったら、すぐ「残すファイル」を保存する。
 ```python
+run("log")      # 前の会話の続きや、古いブックを渡していないかが出る。「注意」が出たら、直す前にそれに従う
 sys.path.insert(0, "."); import excel_harness, openpyxl
 wb = openpyxl.load_workbook(BOOK)
 # ここで直す
@@ -55,7 +56,7 @@ run("done", "何をなぜ変えたか")
 6. **残す**: 最後に出る「残すファイル」（ブックと `history_pack.txt`。ブックを変えていなければ後者だけ）を、残る場所へファイルごと上書き保存し、一覧を見せる。`history_pack.txt` の中身は読まない・書き写さない。`.py` が保存されない環境では、残したい `.py` に `.txt` を付ける。 **一覧の時刻か大きさが変わったのを見てから「保存した」と言う。**
 
 - 動かないときは、直し始めずに、出たエラーをそのまま本人に見せる。動かしたふりをしない。
-- 頼みごとがまだ無いとき（「管理を始めて」「SKILL.md を進めて」だけ）: 1 と 2 と 6 をして、「何を直しますか」と聞く。ブックは直さない。
+- 頼みごとがまだ無いとき（「管理を始めて」「SKILL.md を進めて」だけ）: 1 と 2 と 6 をして、「何を直しますか」と聞く。ブックは直さない。本人に聞くのは数字が合っているかだけ。設計書（`spec.md`）の「内容」や「入力の候補」は、埋めなくてよいし、聞かない。
 - 「続きをして」「合ってる。仕上げて」と言われたとき: まず `brief "続き"`。「本人の答えを待っている」と出たら、そこに書いてある `ok …` を動かす。
 - 前に戻す: `log` で版を見て `restore 版` → `done "版 N に戻した"` → 残すファイルを保存。
 - 覚えた数字の場所を移したときは `ok 新しい場所 --from 元の場所`。本人が「もう要らない」と言って消したものは、`done "…" --removed-ok "本人の言葉"`。

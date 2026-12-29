@@ -2087,7 +2087,7 @@ def test_done_does_the_rest_in_one_go(proj, tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     assert h.main(["done", "基準値を変えた"]) == 0
     out = capsys.readouterr().out
-    assert "できた（版 2）" in out and "入力!B2: 10 → 20" in out and "605 → 616" in out and "聞かずに覚え直した" in out
+    assert "できた（版 2）" in out and "入力!B2（品1・基準値）: 10 → 20" in out and "605 → 616" in out and "聞かずに覚え直した" in out
     assert "残すファイル" in out and ": book.xlsx、history_pack.txt" in out
     text = Path("spec.md").read_text(encoding="utf-8")
     assert "- 確認: 集計!B8 = 560" in text and "まとめ!B1 = 616" in text
@@ -2199,7 +2199,7 @@ def test_code_in_the_skill_works_wherever_the_files_are_put(tmp_path, monkeypatc
     shutil.copyfile(h.__file__, top / tools / "excel_harness.py.txt")
     code = code.replace('"ブック.xlsx"', '"表.xlsx"').replace('"/mnt/data"', repr(str(top)))
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", errors="replace")
-    assert r.returncode and "history_pack.txt が渡されていない" in r.stderr      # 渡し忘れて、新しい履歴を始めない
+    assert r.returncode and "history_pack.txt が無い" in r.stderr      # 渡し忘れて、新しい履歴を始めない
     code = code.replace("FIRST = False", "FIRST = True ")
 
     def go(extra=""):
@@ -2640,6 +2640,13 @@ SCENES = {
     "段の表の並びが崩れる": ({**{f"段!A{r}": v for r, v in enumerate((0, 5, 10, 20), 1)}, **{f"段!B{r}": v for r, v in enumerate((500, 800, 1200, 2000), 1)}, "計!A1": 25, "計!B1": "=VLOOKUP(A1,段!A:B,2)"}, "計!B1",
                    {**{f"段!A{r}": v for r, v in enumerate((0, 5, 10, 20, 15), 1)}, **{f"段!B{r}": v for r, v in enumerate((500, 800, 1200, 2000, 1500), 1)}, "計!A1": 25, "計!B1": "=VLOOKUP(A1,段!A:B,2)"}, "聞く"),
     "桁が変わる": ({"計!A1": 1000, "計!A2": 0.1, "計!B1": "=A1*(1+A2)"}, "計!B1", {"計!A1": 1000, "計!A2": 10, "計!B1": "=A1*(1+A2)"}, "聞く"),
+    "合計が2列並ぶ表に足す": ({**{f"表!A{r}": f"品{r}" for r in range(2, 8)}, **{f"表!{c}{r}": r * k for r in range(2, 8) for k, c in ((3, "B"), (5, "C"))}, "表!A8": "計", "表!B8": "=SUM(B2:B7)", "表!C8": "=SUM(C2:C7)"}, "表!B8",
+                    {**{f"表!A{r}": f"品{r}" for r in range(2, 9)}, **{f"表!{c}{r}": r * k for r in range(2, 9) for k, c in ((3, "B"), (5, "C"))}, "表!A9": "計", "表!B9": "=SUM(B2:B8)", "表!C9": "=SUM(C2:C8)"}, "通る"),
+    "計の手前に月の列を足す": ({"表!A1": "店", "表!B1": "1月", "表!C1": "2月", "表!D1": "計", **{f"表!A{r}": f"店{r}" for r in (2, 3, 4)}, **{f"表!{c}{r}": r * 10 for r in (2, 3, 4) for c in "BC"}, **{f"表!D{r}": f"=SUM(B{r}:C{r})" for r in (2, 3, 4)},
+                    "表!A5": "合計", **{f"表!{c}5": f"=SUM({c}2:{c}4)" for c in "BCD"}}, "表!D5",
+                   {"表!A1": "店", "表!B1": "1月", "表!C1": "2月", "表!D1": "3月", "表!E1": "計", **{f"表!A{r}": f"店{r}" for r in (2, 3, 4)}, **{f"表!{c}{r}": r * 10 for r in (2, 3, 4) for c in "BCD"}, **{f"表!E{r}": f"=SUM(B{r}:D{r})" for r in (2, 3, 4)},
+                    "表!A5": "合計", **{f"表!{c}5": f"=SUM({c}2:{c}4)" for c in "BCDE"}}, "通る"),
+    "式の列を丸ごと消す": (bill(ITEMS), "明細!D5", {k: v for k, v in bill(ITEMS).items() if k not in ("明細!D2", "明細!D3", "明細!D4")}, "直す"),
     "例外の行の率をつぶす": ({**{f"計!A{r}": r * 100 for r in (2, 3, 4)}, "計!C2": "=A2*0.1", "計!C3": "=A3*0.1", "計!C4": "=A4*0.08", "計!C5": "=SUM(C2:C4)"}, "計!C5",
                  {**{f"計!A{r}": r * 100 for r in (2, 3, 4)}, "計!C2": "=A2*0.1", "計!C3": "=A3*0.1", "計!C4": "=A4*0.1", "計!C5": "=SUM(C2:C4)"}, "聞く"),
     "合計の行まで範囲を伸ばす": ({**{f"記録!B{r}": r * 10 for r in range(2, 9)}, "記録!B9": "=SUM(B2:B8)", "計!B1": "=SUM(記録!B2:B8)"}, "計!B1",
@@ -2671,6 +2678,13 @@ def test_everyday_scene(tmp_path, monkeypatch, capsys, name):
     out = capsys.readouterr().out
     got = "通る" if code == 0 else "聞く" if "本人に聞く（直した内容は" in out else "直す"
     assert got == want, out
+    if got == "聞く":      # 画面に出た ok を、そのまま動かせば仕上がる
+        assert h.main(["ok", *re.search(r"よいと言ったら ok (.+?)。それだけで", out)[1].split()]) == 0, capsys.readouterr().out
+    if got != "直す":      # 覚えているのは、今も同じ名前の行の数字
+        old, new = h.Book(next(Path(".").glob("history_0001_*.xlsx"))), h.Book(Path("book.xlsx"))
+        was = h.parse_ref(known, None)[:3]
+        now = [h.read_test(t)[0][:3] for i in h.read_spec(tmp_path)[1] for t in i.tests]
+        assert len(now) == 1 and h.row_name(new, now[0]) == h.row_name(old, was) and h.head_name(new, now[0]) == h.head_name(old, was), now
 
 
 @needs_office
@@ -2711,7 +2725,7 @@ def test_work_on_an_old_book_is_asked(proj, tmp_path, monkeypatch, capsys):
     h.main(["brief", "続き"])
     edit(まとめ_A6="別の見出し")
     capsys.readouterr()
-    assert h.main(["done", "別の見出し"]) == 1 and "そのあとの直し 1 セルが消えている: まとめ!A5" in capsys.readouterr().out
+    assert h.main(["done", "別の見出し"]) == 1 and "そのあとの直し 1 セルが消えている: まとめ!A5" in capsys.readouterr().out and h.main(["ok", "まとめ!A5"]) == 0
 
 
 def test_lost_spec_comes_back(proj, capsys):
@@ -2784,3 +2798,41 @@ def test_known_numbers_are_always_shown(proj, capsys):
     assert h.main(["done", "メモ"]) == 0
     out = capsys.readouterr().out
     assert "集計!B8（小計）: 550（変わらない）" in out or "550（変わらない）" in out
+
+
+@needs_office
+def test_neighbouring_known_numbers_do_not_get_mixed_up(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def cells(items, rate):
+        n = len(items) + 2
+        return {**bill(items), f"明細!A{n}": "小計", f"明細!A{n + 1}": "上乗せ", f"明細!D{n + 1}": f"=D{n}*{rate}", f"明細!A{n + 2}": "合計", f"明細!D{n + 2}": f"=D{n}+D{n + 1}"}
+    write_book(cells(ITEMS, 0.1))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "明細!D5", "明細!D6", "明細!D7"]) == 0
+    write_book(cells([*ITEMS, ("新", 5, 50)], 0.2))
+    capsys.readouterr()
+    assert h.main(["done", "1行足して率も変えた"]) == 1
+    asked = re.search(r"よいと言ったら ok (.+?)。それだけで", capsys.readouterr().out)[1].split()
+    assert h.main(["ok", *asked]) == 0, capsys.readouterr().out
+    tests = sorted(t.split(" ±")[0] for i in h.read_spec(tmp_path)[1] for t in i.tests)
+    assert tests == ["明細!D6 = 390", "明細!D7 = 78", "明細!D8 = 468"]
+    write_book(cells([ITEMS[0], ITEMS[2], ("新", 5, 50)], 0.2))      # 続けて、途中の行を消す
+    capsys.readouterr()
+    assert h.main(["done", "b をやめた"]) == 1
+    asked = re.search(r"よいと言ったら ok (.+?)。それだけで", capsys.readouterr().out)[1].split()
+    assert h.main(["ok", *asked]) == 0, capsys.readouterr().out
+    assert sorted(t.split(" ±")[0] for i in h.read_spec(tmp_path)[1] for t in i.tests) == ["明細!D5 = 350", "明細!D6 = 70", "明細!D7 = 420"]
+
+
+@needs_office
+def test_typed_number_in_a_formula_column_and_names_of_changed_cells(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    assert h.main(["brief", "x"]) == 0
+    write_book({**bill([*ITEMS, ("新", 5, 50)]), "明細!D5": 38})
+    capsys.readouterr()
+    h.main(["done", "1行足した"])
+    assert "式の並ぶ列に、数が直接入っている: 明細!D5（新・額） 38" in capsys.readouterr().out
+    write_book({**bill([("a", 1, 10), ("b", 2, 25), ("c", 3, 30), ("新", 5, 50)])})
+    h.main(["done", "b の価を直した"])
+    assert "明細!C3（b・価）: 20 → 25" in capsys.readouterr().out
