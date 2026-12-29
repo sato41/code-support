@@ -3158,3 +3158,143 @@ def test_only_one_of_two_tables_side_by_side_grows(tmp_path, monkeypatch, capsys
             assert "✕ " not in out.replace("✕ を直したら", ""), out
             assert h.main(["ok", *asked_cells(out)]) == 0
         assert remembered() == want
+
+
+def test_many_rows_are_lined_up_quickly():
+    def lines(rows):
+        return [h.collections.Counter()] + [h.collections.Counter({f"文{a}": 1, f"数{b}": 1}) for a, b in rows]
+    rows = [(f"{k % 30}日", k % 97) for k in range(20000)]
+    for new in (rows[:9000] + [("新", 1)] + rows[9000:], [(a, b + 1) for a, b in rows[:500]] + [("新", 1)] + [(a, b + 1) for a, b in rows[500:]]):
+        out, weak = h.line_up(lines(rows), lines(new))
+        assert len(out) == 20000 and out[20000] == 20001 and out[100] == 100
+
+
+@needs_office
+def test_broken_things_from_the_start_do_not_stop_other_work(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cells = {**bill(ITEMS), "明細!H1": "=#REF!+1", "明細!H2": "=無い名前*2", "明細!H3": "=H4", "明細!H4": "=H3"}
+    write_book(cells)
+    assert h.main(["brief", "x"]) == 0
+    write_book({**cells, "明細!C2": 11})
+    capsys.readouterr()
+    assert h.main(["done", "価を直した"]) == 0, capsys.readouterr().out
+    assert "前の版から" in capsys.readouterr().out
+    write_book({**cells, "明細!C2": 11, "明細!H5": "=#REF!*3"})      # 新しく壊れたものは止める
+    assert h.main(["done", "足した"]) == 1 and "明細!H5" in capsys.readouterr().out
+
+
+@needs_office
+def test_reordered_summary_keeps_the_same_row(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def cells(order):
+        return {"記録!A1": "店", "記録!B1": "数", **{f"記録!A{r}": "東西南"[r % 3] for r in range(2, 11)}, **{f"記録!B{r}": r * r for r in range(2, 11)}, "集計!A1": "店", "集計!B1": "計",
+                **{f"集計!A{r}": x for r, x in enumerate(order, 2)}, **{f"集計!B{r}": f"=SUMIFS(記録!B:B,記録!A:A,A{r})" for r in (2, 3, 4)}}
+    write_book(cells("東西南"))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "集計!B2"]) == 0
+    was = remembered()[0].split(" = ")[1]
+    write_book(cells("南西東"))
+    assert h.main(["done", "順を変えた"]) == 0, capsys.readouterr().out
+    assert remembered() == [f"集計!B4 = {was}"]
+
+
+@needs_office
+@pytest.mark.parametrize("gap", [False, True])
+def test_row_named_by_a_formula_or_across_a_gap_is_followed(tmp_path, monkeypatch, capsys, gap):
+    monkeypatch.chdir(tmp_path)
+    col = "D" if gap else "B"
+
+    def cells(items):
+        out = {"入力!A1": "品", "入力!B1": "数", "集計!A1": "品", f"集計!{col}1": "額"}
+        for r, (a, b) in enumerate(items, 2):
+            out.update({f"入力!A{r}": a, f"入力!B{r}": b, f"集計!A{r}": a if gap else f"=入力!A{r}", f"集計!{col}{r}": f"=入力!B{r}*10"})
+        n = len(items) + 2
+        return {**out, f"集計!A{n}": "合計", f"集計!{col}{n}": f"=SUM({col}2:{col}{n - 1})"}
+    items = [(f"品{k}", k) for k in range(1, 7)]
+    write_book(cells(items))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", f"集計!{col}4"]) == 0
+    write_book(cells([*items[:1], ("新", 9), *items[1:]]))
+    capsys.readouterr()
+    if h.main(["done", "途中に1行足した"]):
+        assert h.main(["ok", *asked_cells(capsys.readouterr().out)]) == 0
+    assert remembered() == [f"集計!{col}5 = 30"]
+
+
+@needs_office
+def test_sheet_name_in_the_words_is_not_permission(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(with_extras(ITEMS))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "明細!D7"]) == 0
+    write_book({k: v for k, v in with_extras(ITEMS).items() if k not in ("明細!A7", "明細!D7")})
+    assert h.main(["done", "図を消した", "--removed-ok", "明細の図の額は無くてよい"]) == 1
+    assert h.main(["done", "図を消した", "--removed-ok", "明細!D70 は無くてよい"]) == 1
+    assert h.main(["done", "合計を消した", "--removed-ok", "合計はもう要らない"]) == 0
+
+
+@needs_office
+def test_a_number_under_a_new_name_is_shown_with_both_names(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cells = {"工事!A1": "項目", "工事!B1": "額", "工事!A2": "材料", "工事!B2": 50000, "工事!A3": "人工", "工事!B3": 80000, "工事!A4": "計", "工事!B4": "=SUM(B2:B3)", "工事!A5": "上乗せ", "工事!B5": "=ROUND(B4*0.1,0)", "工事!A6": "請求", "工事!B6": "=B4+B5"}
+    write_book(cells)
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "工事!B6"]) == 0
+    write_book({**cells, "工事!A6": "前受け", "工事!B6": "=ROUND((B4+B5)*0.3,0)", "工事!A7": "残り", "工事!B7": "=B4+B5-B6", "工事!A8": "請求の総額", "工事!B8": "=SUM(B6:B7)"})
+    capsys.readouterr()
+    assert h.main(["done", "請求を分けた"]) == 1
+    out = capsys.readouterr().out
+    assert "前は（請求・額）、今は（前受け・額）" in out and "工事!B8（請求の総額・額）" in out and "--from 工事!B6" in out, out
+    Path("back").mkdir()
+    for x in Path(".").iterdir():
+        if x.is_file():
+            shutil.copyfile(x, Path("back") / x.name)
+    monkeypatch.chdir("back")
+    assert h.main(["ok", "工事!B6"]) == 0 and "前に覚えていた（請求・額）は、これからは見張らない" in capsys.readouterr().out
+    monkeypatch.chdir(tmp_path)
+    assert h.main(["ok", "工事!B8", "--from", "工事!B6"]) == 0, capsys.readouterr()
+    assert remembered() == ["工事!B8 = 143000"]
+
+
+@needs_office
+def test_rows_named_by_two_columns_are_followed_when_sorted(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def cells(rows):
+        out = {"記録!A1": "店", "記録!B1": "区分", "記録!C1": "額", "集計!A1": "店", "集計!B1": "区分", "集計!C1": "額"}
+        for r in range(2, 14):
+            out.update({f"記録!A{r}": ("本店", "駅前")[r % 2], f"記録!B{r}": ("食品", "雑貨", "本")[r % 3], f"記録!C{r}": r * r})
+        for r, (a, b) in enumerate(rows, 2):
+            out.update({f"集計!A{r}": a, f"集計!B{r}": b, f"集計!C{r}": f"=SUMIFS(記録!C:C,記録!A:A,A{r},記録!B:B,B{r})"})
+        return out
+    rows = [(a, b) for a in ("本店", "駅前") for b in ("食品", "雑貨", "本")]
+    write_book(cells(rows))
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", "集計!C2"]) == 0
+    was = remembered()[0].split(" = ")[1]
+    write_book(cells(sorted(rows, key=lambda x: (x[1], x[0]), reverse=True)))
+    if h.main(["done", "並べ替えた"]):
+        assert h.main(["ok", *asked_cells(capsys.readouterr().out)]) == 0
+    at = 2 + sorted(rows, key=lambda x: (x[1], x[0]), reverse=True).index(("本店", "食品"))
+    assert remembered() == [f"集計!C{at} = {was}"]
+
+
+@needs_office
+def test_marks_counted_somewhere_are_not_new_kinds(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cells = {"当番!A1": "人", **{f"当番!{c}1": f"{k}日" for k, c in enumerate("BCDEF", 1)}, "当番!G1": "日", "当番!H1": "休"}
+    for r in range(2, 6):
+        cells.update({f"当番!A{r}": f"人{r}", **{f"当番!{c}{r}": "日" if c != "D" else "休" for c in "BCDEF"}, f"当番!G{r}": f'=COUNTIF(B{r}:F{r},"日")', f"当番!H{r}": f'=COUNTIF(B{r}:F{r},"休")'})
+    cells["当番!A6"] = "日の人数"
+    cells.update({f"当番!{c}6": f'=COUNTIF({c}2:{c}5,"日")' for c in "BCDEF"})
+    write_book(cells)
+    assert h.main(["brief", "x"]) == 0
+    write_book({**cells, "当番!F2": "休"})
+    capsys.readouterr()
+    assert h.main(["done", "休みに変えた"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_ok_before_done_says_it_is_not_finished(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    assert h.main(["brief", "x"]) == 0
+    write_book(bill([*ITEMS, ("新", 1, 1)]))
+    capsys.readouterr()
+    assert h.main(["ok", "明細!D6"]) == 0 and "まだ仕上がっていない" in capsys.readouterr().out
