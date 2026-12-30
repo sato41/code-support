@@ -6098,3 +6098,108 @@ def test_real_times_are_not_taken_for_text(tmp_path, monkeypatch, capsys, unit):
     assert h.main(["brief", "x"]) == 0
     make_(12)
     assert h.main(["done", "3人足した"]) == 0, capsys.readouterr().out
+
+
+def long_chain(**edits):
+    """品目 → 月の明細 → 店別 → まとめ と、4段つながるブック。"""
+    shops, goods = ["北店", "南店", "東店", "西店"], ["釘", "板", "塗料", "金具"]
+    cells = {"設定!A1": "項目", "設定!B1": "値", "設定!A2": "手数料率", "設定!B2": 0.08, "設定!A3": "送料の基準", "設定!B3": 3000, "品目!A1": "品", "品目!B1": "値", **{f"品目!A{r}": g for r, g in enumerate(goods, 2)}, **{f"品目!B{r}": r * 60 for r in range(2, 6)}}
+    for q in (1, 2, 3):
+        cells |= {f"{q}月!{c}1": v for c, v in zip("ABCDEFG", ["日", "店", "品", "数", "値", "額", "手数料"])}
+        for r in range(2, 22):
+            cells |= {f"{q}月!A{r}": datetime.date(2026, q, r), f"{q}月!B{r}": shops[(r * 7 + q) % 4], f"{q}月!C{r}": goods[(r * 5 + q) % 4], f"{q}月!D{r}": 5 + r * 3 % 11, f"{q}月!E{r}": f"=VLOOKUP(C{r},品目!$A$2:$B$5,2,FALSE)", f"{q}月!F{r}": f"=D{r}*E{r}", f"{q}月!G{r}": f"=ROUND(F{r}*設定!$B$2,0)"}
+    cells |= {"店別!A1": "店", "店別!E1": "計", **{f"店別!{c}1": f"{q}月" for q, c in enumerate("BCD", 1)}, "店別!A6": "計", **{f"店別!{c}6": f"=SUM({c}2:{c}5)" for c in "BCDE"}}
+    for r, x in enumerate(shops, 2):
+        cells |= {f"店別!A{r}": x, f"店別!E{r}": f"=SUM(B{r}:D{r})", **{f"店別!{c}{r}": f"=SUMIF('{q}月'!$B$2:$B$21,$A{r},'{q}月'!$G$2:$G$21)" for q, c in enumerate("BCD", 1)}}
+    return {**cells, "まとめ!A1": "手数料の計", "まとめ!B1": "=店別!E6", "まとめ!A3": "手数料は8%で計算", **edits}
+
+
+@needs_office
+@pytest.mark.parametrize("fault, at, why", [
+    ({"2月!G9": "=ROUND(F9*0.05,0)"}, "2月!G9", "上下と式の形が違う"),
+    ({"2月!F9": 77}, "2月!F9", "直接入っている"),
+    ({"3月!D8": "１２"}, "3月!D8", "文字の「１２」"),
+    ({"3月!B8": "南店　"}, "3月!B8", "少し違う"),
+    ({"1月!B8": "中央店"}, "1月!B8", "どの条件にも無い"),
+    ({"店別!C3": "=SUMIF('3月'!$B$2:$B$21,$A3,'3月'!$G$2:$G$21)"}, "店別!C3", "式の形が違う"),
+    ({"店別!E6": "=SUM(E2:E4)"}, "店別!E6", "入っていない行"),
+    ({"1月!D8": 9000}, "1月!D8", "桁が違う"),
+    ({"品目!A3": "紐"}, "", "#N/A"),
+    ({f"2月!{c}22": v for c, v in zip("ABCDEFG", [datetime.date(2026, 2, 21), "北店", "釘", 7, "=VLOOKUP(C22,品目!$A$2:$B$5,2,FALSE)", "=D22*E22"])} | {"店別!C2": "=SUMIF('2月'!$B$2:$B$22,$A2,'2月'!$G$2:$G$22)", "店別!C3": "=SUMIF('2月'!$B$2:$B$22,$A3,'2月'!$G$2:$G$22)", "店別!C4": "=SUMIF('2月'!$B$2:$B$22,$A4,'2月'!$G$2:$G$22)", "店別!C5": "=SUMIF('2月'!$B$2:$B$22,$A5,'2月'!$G$2:$G$22)"}, "2月!G22", "この列の式が無い"),
+    ({"店別!C1": "1月", "店別!B1": "2月"}, "店別!B2", "「2月」の所なのに"),
+    ({f"1月!{c}21": v for c, v in zip("ABCD", [datetime.date(2026, 1, 20), "西店", "板", 5 + 20 * 3 % 11])} | {f"1月!{c}20": v for c, v in zip("ABCD", [datetime.date(2026, 1, 20), "西店", "板", 5 + 20 * 3 % 11])}, "1月!B21", "まったく同じ中身"),
+    ({"まとめ!B1": "='店別'!B6+'店別'!C6+'店別'!D6", "店別!B6": "=SUM('1月'!G2:G21)+SUM('2月'!G2:G21)+SUM('2月'!G2:G21)"}, "店別!B6", "2回見ていて"),
+    ({f"2月!G{r}": f"=ROUND(F{r}*0.05,0)" for r in range(11, 22)}, "2月!G11", "列の途中から式の形が変わる"),
+    ({"まとめ!B1": """=SUMIF('1月'!B2:B21,"北",'1月'!G2:G21)"""}, "まとめ!B1", "1つも無い（近いのは「北店」）"),
+])
+def test_trace_points_at_the_origin(tmp_path, monkeypatch, capsys, fault, at, why):
+    monkeypatch.chdir(tmp_path)
+    write_book(long_chain(**fault))
+    assert h.main(["brief", "x"]) == 0
+    capsys.readouterr()
+    assert h.main(["trace", "まとめ!B1"]) == 0
+    first = next(x for x in capsys.readouterr().out.splitlines() if x.startswith("  1. "))
+    assert first.startswith(f"  1. {at}") and why in first, first
+
+
+@needs_office
+def test_trace_is_quiet_on_a_sound_book_and_lists_what_must_follow(tmp_path, monkeypatch, capsys):
+    from openpyxl.worksheet.datavalidation import DataValidation
+    monkeypatch.chdir(tmp_path)
+    write_book(long_chain())
+    wb = openpyxl.load_workbook("book.xlsx")
+    dv = DataValidation(type="list", formula1='"北店,南店,東店,西店"')
+    dv.add("B2:B21")
+    wb["1月"].add_data_validation(dv)
+    wb.save("book.xlsx")
+    assert h.main(["brief", "x"]) == 0
+    capsys.readouterr()
+    assert h.main(["trace", "まとめ!B1"]) == 0
+    assert "形のおかしい所は見つからない" in (out := capsys.readouterr().out) and "設定!B2（手数料率・値） = 0.08" in out, out
+    assert h.main(["trace", "設定!B2"]) == 0
+    assert "まとめ!A3「手数料は8%で計算」" in (out := capsys.readouterr().out) and "行き着く先: まとめ!B1" in out, out
+    assert h.main(["trace", "店別!A3"]) == 0
+    assert "入力規則 '1月'!B2:B21" in (out := capsys.readouterr().out) and "2月!B 列" in out, out
+
+
+@needs_office
+def test_trace_tells_which_edit_touched_the_number(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(long_chain())
+    assert h.main(["brief", "x"]) == 0
+    write_book(long_chain(**{"2月!G9": "=ROUND(F9*0.05,0)"}))
+    h.main(["done", "一部の率を下げた"])
+    capsys.readouterr()
+    assert h.main(["trace", "まとめ!B1"]) == 0
+    assert "版 2「一部の率を下げた」で変わった所" in (out := capsys.readouterr().out) and "最近この数字に関わる所が変わった版: 版 2" in out, out
+
+
+@needs_office
+def test_trace_checks_names_and_sorted_tables(tmp_path, monkeypatch, capsys):
+    from openpyxl.workbook.defined_name import DefinedName
+    monkeypatch.chdir(tmp_path)
+    write_book({"設定!A1": "項目", "設定!B1": "値", "設定!A2": "手数料率", "設定!B2": 0.1, "設定!A3": "不良率の上限", "設定!B3": 0.03, "表!A1": "点", "表!B1": "段", **{f"表!A{r}": v for r, v in enumerate((0, 50, 35, 80), 2)}, **{f"表!B{r}": r for r in range(2, 6)},
+                **{f"計算!A{r}": f"品{r}" for r in range(2, 12)}, **{f"計算!B{r}": r * 9 for r in range(2, 12)}, "計算!A1": "品", "計算!B1": "点", "計算!C1": "段", "計算!D1": "手数料", **{f"計算!C{r}": f"=VLOOKUP(B{r},表!$A$2:$B$5,2)" for r in range(2, 12)}, **{f"計算!D{r}": f"=B{r}*C{r}*手数料率" for r in range(2, 12)}, "計算!F1": "=SUM(D2:D11)", "計算!F3": "手数料は、点と段に率を掛けて計算します。"})
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb.defined_names["手数料率"] = DefinedName("手数料率", attr_text="設定!$B$3")
+    wb.save("book.xlsx")
+    assert h.main(["brief", "x"]) == 0
+    capsys.readouterr()
+    assert h.main(["trace", "計算!F1"]) == 0
+    out = capsys.readouterr().out
+    assert "名前「手数料率」が、「不良率の上限」を指している" in out and "小さい順に並んでいない" in out, out
+    assert "計算!D2 など 10（手数料） =B2*C2*手数料率" in out and "計算!F3: 手数料は、点と段に率を掛けて計算します。" in out, out
+
+
+@needs_office
+def test_trace_finds_other_ways_of_writing_the_same_value(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book({"設定!A1": "項目", "設定!B1": "値", "設定!A2": "大口の境目", "設定!B2": 10000000, "設定!A3": "期首", "設定!B3": datetime.date(2026, 4, 1), "設定!A4": "待ち", "設定!B4": 30,
+                **{f"明細!A{r}": f"件{r}" for r in range(2, 8)}, **{f"明細!B{r}": r * 3000000 for r in range(2, 8)}, **{f"明細!C{r}": datetime.date(2026, 4, r) for r in range(2, 8)}, "明細!A1": "件", "明細!B1": "額", "明細!C1": "日",
+                "まとめ!A1": "1,000万円以上の件数", "まとめ!B1": '=COUNTIF(明細!B2:B7,">=10000000")', "まとめ!A2": "2026年4月からの件数", "まとめ!B2": '=COUNTIF(明細!C2:C7,">="&DATE(2026,4,1))', "まとめ!A3": "長い", "まとめ!B3": '=COUNTIF(明細!B2:B7,">30")'})
+    assert h.main(["brief", "x"]) == 0
+    for at, wants in (("設定!B2", ["まとめ!B1", "まとめ!A1「1,000万円以上"]), ("設定!B3", ["まとめ!B2", "まとめ!A2「2026年4月から"]), ("設定!B4", ["まとめ!B3"])):
+        capsys.readouterr()
+        assert h.main(["trace", at]) == 0
+        out = capsys.readouterr().out.split("■ ここを変えるとき")[1]
+        assert all(w in out for w in wants), out

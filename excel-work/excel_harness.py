@@ -17,6 +17,7 @@ git は要らない。1つのフォルダで1つのブックを扱い、その�
   python excel_harness.py code ／ code --end      大きく作り直すとき、ブックをコードにして直す ／ 終わって Excel を直接直す形に戻す
   python excel_harness.py brief --code 集計!B8     .py を正本にしたとき、コードのどこを直せばよいかを引く（言葉でもよい）
   python excel_harness.py fix                     openpyxl が保存のときに「None」へ変えたグラフの空の文字を戻す
+  python excel_harness.py trace 集計!C5           その数字がおかしいときの原因の候補と、変えたいときに直す所
   python excel_harness.py impact                  最後に合格した版から変わったセルと、式をたどった影響先・見直す設計項目
   python excel_harness.py confirm R2 "何を確かめたか"  設計項目と今の中身が合っていると記録する
   python excel_harness.py check                   点検（NG・未検証・注意）
@@ -46,6 +47,8 @@ import json
 import math
 import os
 import posixpath
+import itertools
+import unicodedata
 import re
 import shutil
 import subprocess
@@ -142,6 +145,7 @@ AGENTS = """# AI への決まり（excel_harness.py が作った。直してよ�
    ✕ が出たら直して、もう一度 done。？ が出たら、そのまま本人に見せて聞く（途中の控えは残っている）。よいと言われたら ok だけで仕上がる。足した行を範囲に入れ忘れたと分かったら、聞かずに直して done。
 4. 見せる: done が出した「変えた所」「変わった数字」「覚えている数字」「気をつけること」を、省かずに本人へ伝える。
 {spec} は道具が書く。説明や「決まり」を足したいときだけ、先頭の表に従って直す（「範囲」「入力」「エラー可」にはセルの範囲だけ）。
+どこから直すかを調べるとき: `trace シート!セル`（数字がおかしいときの原因の候補と、変えたいときに式では付いて来ない所）。
 細かく確かめたいとき: `impact`（影響先）・`check`（点検だけ）・`confirm`・`save`。戻すとき: `log`・`diff`・`restore 版`。
 - LibreOffice 24.2 が計算できない関数は使わない: XLOOKUP・XMATCH・FILTER・SORT・UNIQUE・SEQUENCE・LET・LAMBDA・TEXTSPLIT・VSTACK など。
   代わりに INDEX+MATCH・SUMIFS・COUNTIFS・SUMPRODUCT・AGGREGATE や、途中の計算を置く列を使う。
@@ -4626,17 +4630,603 @@ def odd_ones(book: Book) -> list[Cell]:
                   and pattern(u, c[1] - 1, c[2]) == pattern(d, c[1] + 1, c[2])]
 
 
-def written_numbers(book: Book) -> dict[float, list[Cell]]:
-    """式に直接書いてある数 → その式。0・1・2・10・100 のような、どこにでも出る数は除く。"""
+def written_numbers(book: Book, common: float | None = None) -> dict[float, list[Cell]]:
+    """式に直接書いてある数 → その式。0・1・2・10・100 のような、どこにでも出る数は除く（common に挙げた数は入れる）。"""
     out = collections.defaultdict(list)
     for c, f in book.formulas.items():
         try:
             for kind, sub_, v in tokens(f):
-                if (kind, sub_) == ("OPERAND", "NUMBER") and float(v) not in (0, 1, 2, 10, 100):
+                if (kind, sub_) == ("OPERAND", "NUMBER") and (float(v) not in (0, 1, 2, 10, 100) or float(v) == common):
                     out[float(v)].append(c)
         except Exception:
             pass
     return out
+
+
+# ---- どこから直すか -----------------------------------------------------------
+def sources(book: Book, start: Cell) -> dict[Cell, Cell | None]:
+    """start の結果を左右するセル → それを見ている、start に近い側のセル（道筋）。"""
+    book.upstream([start])      # 列ごとの行の一覧を作らせる
+    way_, boxes, queue = {start: None}, set(), collections.deque([start])
+    while queue:
+        c = queue.popleft()
+        for b in dict.fromkeys(book.refs(c)[0]) if c in book.formulas else ():
+            if b in boxes:
+                continue
+            boxes.add(b)
+            for k, rows in book._columns[b[0]].items():
+                if b[2] <= k <= b[4]:
+                    for r in rows[bisect.bisect_left(rows, b[1]):bisect.bisect_right(rows, b[3])]:
+                        if (x := (b[0], r, k)) not in way_:
+                            way_[x] = c
+                            queue.append(x)
+    return way_
+
+
+def squash(t: str) -> str:
+    """見た目が同じ文字をそろえる（全角・半角、空白、大文字・小文字）。"""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", t)).lower()
+
+
+def suspects(book: Book, vals: dict[Cell, object], scope: set[Cell]) -> list[tuple[int, Cell, str]]:
+    """scope の中で、原因らしいセル。(疑わしさ, セル, 理由)。"""
+    out: list[tuple[int, Cell, str]] = []
+    put = lambda n, c, why: out.append((n, c, why))
+    val = lambda c: vals.get(c, book.cells.get(c)) if c in book.formulas else book.cells.get(c)
+    fx = lambda c: short(book.formulas[c], 60)
+    shape = functools.lru_cache(maxsize=None)(lambda c: pattern(book.formulas[c], c[1], c[2]))
+    # 1. エラーの出どころ
+    for c in scope:
+        if c in book.formulas and isinstance(v := val(c), str) and v in ERRORS:
+            if not any(isinstance(val(x), str) and val(x) in ERRORS for b in book.refs(c)[0] for x in book.pick_some([b], 3000) if x != c):
+                put(100, c, f"ここで {v} が出ている（{fx(c)}）")
+    lines: dict[tuple, list[Cell]] = collections.defaultdict(list)      # 列・行のまとまり
+    for c in scope:
+        lines["列", c[0], c[2]].append(c)
+        if c in book.formulas:
+            lines["行", c[0], c[1]].append(c)
+    for (kind, s, k), cells in lines.items():
+        full = [x for x in (book.pick([(s, 1, k, MAX_ROW, k)]) if kind == "列" else book.pick([(s, k, 1, k, MAX_COL)]))]      # 比べる相手は、たどれない所も含める
+        forms = [c for c in full if c in book.formulas]
+        if kind == "行":      # 月ごとの列のように、見るシートだけが違うものは、同じ形とみなす
+            shape_ = lambda c: re.sub(r"(?:'[^']+'|[^\s'!=+*/(),&<>^-]+)!", "!", shape(c))
+        else:
+            shape_ = shape
+        shapes = collections.Counter(map(shape_, forms))
+        if len(forms) >= 4 and shapes.most_common(1)[0][1] >= 3:
+            top, n = shapes.most_common(1)[0]
+            like = next(c for c in forms if shape_(c) == top)
+            body = [c for c in forms if shape_(c) == top]
+            lo, hi = min(body), max(body)
+            for c in cells:
+                if c in book.formulas and shape_(c) != top and shapes[shape_(c)] <= max(2, n // 8) and n * 2 > len(forms) - 3:
+                    total = PLAIN_TOTAL.fullmatch(book.formulas[c]) or TOTAL.search(row_name(book, c)) or TOTAL.search(head_name(book, c))
+                    if not total or lo < c < hi and not TOTAL.search(row_name(book, c)):
+                        put((92 if kind == "列" else 84) - (0 if lo < c < hi else 30), c, f"{'上下' if kind == '列' else '左右'}と式の形が違う。ここは {fx(c)}、ほかは {short(book.formulas[like], 60)}（{a1(like)} など {n} か所）")
+        if kind == "行":
+            continue
+        run = [(k_, list(m)) for k_, m in itertools.groupby(forms, key=shape_)]
+        big = [(k_, m) for k_, m in run if len(m) >= 4]
+        if len(big) >= 2 and len({k_ for k_, _ in big}) == 2 and sum(len(m) for _, m in big) * 10 >= len(forms) * 9 and head_name(book, big[0][1][0]) == head_name(book, big[-1][1][0]):      # 上と下で、式が変わる列
+            size = collections.Counter()
+            for k_, m in big:
+                size[k_] += len(m)
+            digits = lambda k_: len(re.findall(r"(?<![A-Z$\d.])\d+\.\d+", k_))      # 片方だけに小数が直接書いてあれば、そちら
+            less = max(size, key=digits) if len({digits(k_) for k_ in size}) > 1 else min(size, key=lambda k_: (size[k_], -min(i for i, (x, _) in enumerate(big) if x == k_)))
+            like = next(m[0] for k_, m in big if k_ != less)
+            for k_, m in big:
+                for c in m if k_ == less else ():
+                    if c in scope:
+                        put(91, c, f"列の途中から式の形が変わる。ここは {fx(c)}、ほかは {short(book.formulas[like], 60)}（{a1(like)} など {len(forms) - size[less]} か所）")
+        elif len(forms) == 3 and forms[2][1] - forms[0][1] == 2 and sorted(shapes.values()) == [1, 2]:
+            c = next(c for c in forms if shapes[shape(c)] == 1)
+            if c in scope and not PLAIN_TOTAL.fullmatch(book.formulas[c]) and not TOTAL.search(row_name(book, c)):
+                put(78, c, f"上下の2つと式の形が違う。ここは {fx(c)}、ほかは {short(book.formulas[next(x for x in forms if x != c)], 60)}")
+        consts = [c for c in full if c not in book.formulas]
+        body = [c for c in forms if shapes[shape(c)] >= 3]
+        if len(body) >= 4:
+            lo, hi = min(body), max(body)
+            for c in consts:
+                if c in scope and lo < c < hi and is_number(book.cells[c]) and len([x for x in consts if lo < x < hi and is_number(book.cells[x])]) * 4 <= len(body):
+                    put(95, c, f"式の並ぶ列に、数 {result_text(book.cells[c])} が直接入っている（隣は {short(book.formulas[body[0]], 60)}）")
+        nums = [c for c in consts if is_number(book.cells[c])]
+        days = [c for c in consts if isinstance(book.cells[c], str) and re.match(r"\d{4}-\d\d-\d\d", book.cells[c])]
+        for c in consts:
+            v = book.cells[c]
+            if c not in scope or not isinstance(v, str) or c in days:
+                continue
+            t = unicodedata.normalize("NFKC", v).strip()
+            if len(nums) >= 3 and head_name(book, c) and is_number(as_value(re.sub(r"[¥\\,円個件人台本回%\s]", "", t).replace("△", "-"))) and not re.fullmatch(r"0\d+", t):
+                put(96, c, f"数の列に、文字の「{short(v, 20)}」が入っている（合計や計算に入らない）")
+            elif len(days) >= 3 and re.fullmatch(r"\d{2,4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}[/月]\d{1,2}日?", t):
+                put(94, c, f"日付の列に、文字の「{short(v, 20)}」が入っている（日付として数えられない）")
+        if len(days) >= 8:
+            month = collections.Counter(book.cells[c][:4] for c in days)
+            for c in days:
+                if c in scope and month[book.cells[c][:4]] <= max(1, len(days) // 25):
+                    put(82, c, f"日付の年が、ほかと違う（{book.cells[c][:10]}。ほかは {month.most_common(1)[0][0]} 年）")
+        if len(nums) >= 6:
+            logs = sorted(math.log10(abs(book.cells[c])) for c in nums if book.cells[c])
+            mid = logs[len(logs) // 2] if logs else 0
+            wide = logs[len(logs) * 9 // 10] - logs[len(logs) // 10] if logs else 0
+            minus = [c for c in nums if book.cells[c] < 0]
+
+            def alone(x: float) -> bool:
+                """中央から見て、手前の値との間が大きく空いている（なだらかに続く小さい数や大きい数は、桁違いではない）。"""
+                near_ = [y for y in logs if (y < x - 1e-9 if x > mid else y > x + 1e-9)]
+                return bool(near_) and abs(x - (max(near_) if x > mid else min(near_))) > 0.4 and sum(1 for y in logs if (y >= x if x > mid else y <= x)) * 20 <= max(20, len(logs))
+            for c in nums:
+                if c not in scope or not book.cells[c]:
+                    continue
+                gap = abs((at := math.log10(abs(book.cells[c]))) - mid)
+                rest = [y for y in logs if abs(y - at) > 1e-9]
+                spread = rest[len(rest) * 9 // 10] - rest[len(rest) // 10] if len(rest) > 4 else wide
+                if gap > max(0.7, spread * 0.9) and alone(at):
+                    put(80 if gap > 1.5 else 72, c, f"ほかの行と桁が違う（{result_text(book.cells[c])}。真ん中の値は {result_text(round(10 ** mid, 2))}）")
+                elif book.cells[c] < 0 and len(minus) * 12 <= len(nums):
+                    put(74, c, f"ここだけマイナス（{result_text(book.cells[c])}）")
+            if len({c[1] for c in nums}) >= 8:
+                have = {c[1] for c in full}
+                lo, hi = min(nums)[1], max(nums)[1]
+                gaps = [r for r in range(lo, hi) if r not in have and (s, r, max(1, k - 1)) in book.cells and row_name(book, (s, r, k)) and not TOTAL.search(row_name(book, (s, r, k)))]
+                if gaps and len(gaps) * 10 <= len(nums):
+                    for r in gaps[:5]:
+                        put(66, (s, r, k), f"この列は、ほかの行には数があるのに、ここだけ空（{row_name(book, (s, r, k))}）")
+            for left in range(k - 1, max(0, k - 6), -1):      # 同じ名前なのに、数が違う（一個の値段など）
+                names = collections.defaultdict(list)
+                for c in nums:
+                    if t := text_at(book, (s, c[1], left)):
+                        names[t].append(c)
+                many = [m for m in names.values() if len(m) >= 3]
+                same_ = [m for m in many if collections.Counter(book.cells[c] for c in m).most_common(1)[0][1] * 5 >= len(m) * 4 - 1]
+                if len(many) >= 2 and len(same_) * 10 >= len(many) * 9:
+                    for m in same_:
+                        usual = collections.Counter(book.cells[c] for c in m).most_common(1)[0][0]
+                        for c in m:
+                            if book.cells[c] != usual and c in scope:
+                                put(85, c, f"同じ「{text_at(book, (s, c[1], left))}」の行は {result_text(usual)} なのに、ここは {result_text(book.cells[c])}")
+                    break
+        words = collections.defaultdict(collections.Counter)      # 表記のゆれ
+        for c in consts:
+            if isinstance(book.cells[c], str) and c not in days:
+                words[squash(book.cells[c])][book.cells[c]] += 1
+        for c in consts:
+            if c in scope and isinstance(v := book.cells[c], str) and c not in days and len(w := words[squash(v)]) > 1 and w[v] < max(w.values()):
+                put(94, c, f"「{v}」が、ほかの「{w.most_common(1)[0][0]}」と少し違う（空白や全角・半角）。同じものとして数えられない")
+        blank_formulas(book, s, k, body, put)
+        order = [c for c in days if c[1] > 1]      # 日付の並び。1つだけ順番から外れているもの
+        if len(order) >= 10:
+            v = [book.cells[c][:10] for c in order]
+            if sum(a <= b for a, b in zip(v, v[1:])) >= (len(v) - 1) * 0.93:
+                for i in range(1, len(v) - 1):
+                    if v[i - 1] <= v[i + 1] and not v[i - 1] <= v[i] <= v[i + 1] and order[i] in scope:
+                        put(86, order[i], f"日付の並びから外れている（{v[i]}。前後は {v[i - 1]} と {v[i + 1]}）" + ("。月と日が逆かもしれない" if v[i - 1] <= f"{v[i][:4]}-{v[i][8:]}-{v[i][5:7]}" <= v[i + 1] else ""))
+    twins(book, scope, put)
+    # 同じ作りのシートどうし（月別・部門別）
+    kin: dict[tuple, list[str]] = {}
+    for s in {c[0] for c in scope}:
+        kin.setdefault(tuple(t for t in book.sheets if t == s or same_heads(book, t, s)), []).append(s)
+    for group in kin:
+        if len(group) < 3 and not (len(group) >= 2 and any(len([t for t in book.sheets if t in group or same_heads(book, t, s)]) >= 3 for s in group)):
+            continue
+        family = {t for t in book.sheets if t in group or any(same_heads(book, t, g) for g in group)}
+        for c in (c for c in scope if c in book.formulas and c[0] not in family):      # 3つのうち1つを2回見て、1つを見ていない
+            seen = [m for m in re.findall(r"(?:'((?:[^']|'')+)'|([^\s'!=+*/(),&<>^\"-]+))!", book.formulas[c])]
+            seen = [t for t in ((a or b).replace("''", "'") for a, b in seen) if t in family]
+            if len(seen) == len(family) and len(set(seen)) == len(family) - 1:
+                twice = next(t for t in seen if seen.count(t) > 1)
+                put(91, c, f"シート「{twice}」を2回見ていて、「{'・'.join(sorted(family - set(seen)))}」を見ていない（{fx(c)}）")
+        for at in {c[1:] for c in scope if c[0] in group and c in book.formulas}:
+            looks = {t: frozenset(re.sub("|".join(re.escape(x) for x in sorted({squash_sheet(y) for y in (t,)}, key=len)), "", z) if t else z for z in bare(book, (t, *at))) for t in group if (t, *at) in book.formulas}
+            if len(looks) < 3:
+                continue
+            top, n = collections.Counter(looks.values()).most_common(1)[0]
+            for t, x in looks.items():
+                if x != top and not x & top and n * 3 >= len(looks) * 2 and (t, *at) in scope:
+                    other = next(u for u in looks if looks[u] == top)
+                    put(90, (t, *at), f"同じ作りの「{other}」などと式が違う。ここは {fx((t, *at))}、{other} は {short(book.formulas[(other, *at)], 60)}")
+    # 範囲と参照先
+    heads = {squash(t): t for t in book.sheets}
+    kinds_in: dict[Box, set[str]] = {}
+    total_of = {c: b for c in book.formulas if (m := re.fullmatch(r"=SUM\(([^(),]+)\)", book.formulas[c], re.I)) and (b := parse_ref(m[1], c[0]))}
+    for c in (c for c in scope if c in book.formulas):
+        f, boxes = book.formulas[c], list(dict.fromkeys(book.refs(c)[0]))
+        if uneven(book, c):
+            put(93, c, f"範囲の大きさがそろっていない（{fx(c)}）")
+        for b in boxes:
+            s, r1, k1, r2, k2 = b
+            if r2 > r1 and r2 < MAX_ROW - 1:
+                ends = lambda r: next((x for q in range(k1, min(k2, k1 + 6) + 1) if (x := (s, r, q)) in book.cells), None)
+                kind_ = lambda x: None if x is None else shape(x) if x in book.formulas else "数" if is_number(book.cells[x]) else "日" if countable(book.cells[x]) else "文"
+                low, below, above, first = ends(r2), ends(r2 + 1), ends(r1 - 1) if r1 > 1 else None, ends(r1)
+                if below and low and kind_(below) == kind_(low) and below != c and not TOTAL.search(row_name(book, (s, r2 + 1, k2 + 1))) and not TOTAL.search(str(book.cells[below])) and not (below in total_of and not (low in total_of and shape(low) == shape(below))):
+                    more = 1
+                    while kind_(ends(r2 + 1 + more)) == kind_(low) and more < 5000:
+                        more += 1
+                    put(88, c, f"見ている範囲 {box_text(b)} の続きに、入っていない行が {more} ある（{a1(below)}「{short(book.cells[below], 16)}」から）")
+                if above and first and kind_(above) == kind_(first) != "文" and above != c and above not in total_of and not (is_number(book.cells[above]) and 1900 <= book.cells[above] <= 2200) and "$" not in f:
+                    put(76, c, f"見ている範囲 {box_text(b)} の前の行が入っていない（{a1(above)}「{short(book.cells[above], 16)}」）")
+                if c in total_of:
+                    inner_ = [x for x in total_of if x != c and inside(x, b) and total_of[x][0] == b[0] and total_of[x][2] <= x[2] <= total_of[x][4] and b[1] <= total_of[x][1] and total_of[x][3] <= b[3] and total_of[x][3] > total_of[x][1]]
+                    part_ = [x for x in total_of if x != c and inside(x, b) and total_of[x][0] == b[0] and total_of[x][2] <= x[2] <= total_of[x][4] and total_of[x][3] > total_of[x][1]]
+                    if part_ and not inner_ and len(part_) * 2 < len(book.pick([(b[0], b[1], c[2], b[3], c[2])])):
+                        put(91, c, f"合計の範囲 {box_text(b)} に、ほかの合計 {'・'.join(a1(x) + label(book, x) for x in sorted(part_)[:3])} が入っている")
+                    if inner_:
+                        put(86, c, f"合計の範囲 {box_text(b)} に、小計 {'・'.join(a1(x) for x in sorted(inner_)[:3])} も入っていて、2重に足している")
+            if b[1:3] == b[3:5] and s != c[0] and len(boxes) <= 3:      # 1つのセルを写している式。名前が合っているか
+                here, there = row_name(book, c), row_name(book, b[:3])
+                if here and there and here != there and named_at(book, s, here) and named_at(book, c[0], there):
+                    put(87, c, f"「{here}」の行なのに、別のシートの「{there}」（{a1(b[:3])}）を見ている")
+            for word in {over_name(book, c), upper_name(book, c), head_name(book, c), row_name(book, c)} - {""} if s != c[0] else ():      # シート名の一部が合うもの（「5月」と「配車_5月」）
+                if word not in s and len(word) >= 2 and (hit := [t for t in book.sheets if word in t and t != c[0]]) and len(hit) == 1 and same_heads(book, hit[0], s) and hit[0] not in {q[0] for q in boxes}:
+                    put(89, c, f"「{word}」の所なのに、シート「{s}」を見ている（{fx(c)}）")
+            for word in {head_name(book, c), row_name(book, c)} - {""}:      # 「7月」の列が、シート「8月」を見ている
+                if s != c[0] and (t := heads.get(squash(word))) and t != s and same_heads(book, t, s) and t not in {q[0] for q in boxes}:
+                    put(89, c, f"「{word}」の所なのに、シート「{s}」を見ている（{fx(c)}）")
+        for rng, op, word in re.findall(r"((?:'[^']+'!|[^\s'!=+*/(),&<>^\"-]+!)?\$?[A-Z]{1,3}\$?\d+:\$?[A-Z]{1,3}\$?\d+),\s*\"(<>|=)?([^\"<>=*?&]+)\"", f) if re.search(r"IFS?\(", f, re.I) else ():      # 条件の言葉が、見ている列に無い
+            if (b := parse_ref(rng, c[0])) and not is_number(as_value(word)):
+                if b not in kinds_in:
+                    kinds_in[b] = {str(v) for x in book.pick([b]) if isinstance(v := val(x), str)}
+                if kinds_in[b] and word not in kinds_in[b] and len(kinds_in[b]) <= 60:
+                    near_ = max(kinds_in[b], key=lambda t: likeness(t, word))
+                    put(88 if likeness(near_, word) >= 0.4 else 64, c, f"条件の「{word}」が、見ている列 {box_text(b)} に1つも無い" + (f"（近いのは「{short(near_, 16)}」）" if likeness(near_, word) >= 0.4 else ""))
+        if re.search(r"(?:VLOOKUP|HLOOKUP|MATCH)\(", f, re.I):
+            if re.search(r"(?:V|H)LOOKUP\((?:[^(),]|\([^()]*\))+,(?:[^(),]|\([^()]*\))+,(?:[^(),]|\([^()]*\))+(?:,\s*(?:TRUE|1)?\s*)?\)", f, re.I):
+                put(58, c, f"検索が「近い値でもよい」形になっている（{fx(c)}）。ぴったり合うものを探すなら FALSE を付ける")
+        if "IFERROR" in f.upper() and val(c) in (0, "", None):
+            put(70, c, f"IFERROR でエラーが隠れているかもしれない（結果が {result_text(val(c)) if val(c) is not None else '空'}。{fx(c)}）")
+    # 引く表・集計の一覧
+    looked: dict[Box, Cell] = {}
+    for c in scope:
+        if c in book.formulas and re.search(r"(?:VLOOKUP|MATCH|SUMIFS?|COUNTIFS?|AVERAGEIFS?)\(", book.formulas[c], re.I):
+            for b in book.refs(c)[0]:
+                if b[3] > b[1] and b[3] - b[1] < 5000:
+                    looked.setdefault((b[0], b[1], b[2], b[3], b[2]), c)
+    for b, c in looked.items():
+        keys = [x for x in book.pick([b]) if x not in book.formulas and text_at(book, x)]
+        if re.search(r"(?:VLOOKUP|MATCH)\(", book.formulas[c], re.I):
+            first: dict[str, Cell] = {}
+            for x in keys:
+                if (t := squash(text_at(book, x))) in first and row_values(book, x) != row_values(book, first[t]):
+                    put(83, x, f"引く表に「{text_at(book, x)}」が2回あり、中身が違う（使われるのは {a1(first[t])} だけ）")
+                first.setdefault(t, x)
+    tables: set[Box] = set()
+    near = re.compile(r"(?:V|H)LOOKUP\((?:[^(),]|\([^()]*\))+,((?:[^(),]|\([^()]*\))+),(?:[^(),]|\([^()]*\))+(?:,\s*(?:TRUE|1)?\s*)?\)", re.I)
+    for t, c in {m[1].strip(): c for c in sorted(scope) if c in book.formulas for m in near.finditer(book.formulas[c])}.items():
+        t = next((v for (_, n), v in book.names.items() if n == t), t)      # 近い値でさがす表は、小さい順でないと違う行を返す
+        if (b := parse_ref(t, c[0])) and b[3] > b[1]:
+            keys = [x for x in book.pick([(b[0], b[1], b[2], b[3], b[2])]) if is_number(book.cells[x])]
+            for x, y in zip(keys, keys[1:]):
+                if book.cells[x] > book.cells[y]:
+                    put(93, y, f"近い値でさがす表が、小さい順に並んでいない（{a1(x)} が {result_text(book.cells[x])}、次が {result_text(book.cells[y])}）。使っているのは {a1(c)}")
+    for c in sorted(c for c in scope if c in book.formulas and re.search(r"MATCH\(", book.formulas[c], re.I))[:4000]:
+        for t in re.findall(r"MATCH\((?:[^(),]|\([^()]*\))+,((?:[^(),]|\([^()]*\))+)(?:,\s*1)?\s*\)", book.formulas[c], re.I):
+            t = next((v for (_, n), v in book.names.items() if n == t.strip()), t.strip())
+            if (b := parse_ref(t, c[0])) and b[2] == b[4] and b[3] > b[1] and b not in tables:
+                tables.add(b)
+                keys = [x for x in book.pick([b]) if is_number(book.cells[x])]
+                for x, y in zip(keys, keys[1:]):
+                    if book.cells[x] > book.cells[y]:
+                        put(93, y, f"近い値でさがす表が、小さい順に並んでいない（{a1(x)} が {result_text(book.cells[x])}、次が {result_text(book.cells[y])}）。使っているのは {a1(c)}")
+    used = " ".join({book.formulas[c] for c in scope if c in book.formulas})
+    for (_, name), t in book.names.items():      # 名前の定義が、別の項目を指している
+        if (b := parse_ref(t, None)) and b[:3] in book.cells and b[1:3] == b[3:5] and re.search(rf"(?<![\w.]){re.escape(name)}(?![\w.])", used):
+            says = squash(row_name(book, b[:3]))
+            other = [x for x in book.pick([(b[0], max(1, b[1] - 30), b[2], b[1] + 30, b[2])]) if x != b[:3] and likeness(name, row_name(book, x)) > likeness(name, says) + 0.25]
+            if says and other:
+                best_ = max(other, key=lambda x: likeness(name, row_name(book, x)))
+                put(95, b[:3], f"名前「{name}」が、「{row_name(book, b[:3])}」を指している。「{row_name(book, best_)}」（{a1(best_)}）の間違いかもしれない")
+    out += [(n, c, why) for n, c, why in ((78, *x) for x in missing_kinds(book, scope))]
+    broke = {b for n, c, _ in out if n == 100 for b in book.refs(c)[0]}      # エラーの出た式が見ている、おかしいセル。そちらが大もと
+    out = [(103 if 100 != n and n >= 83 and any(inside(c, b) for b in broke if b[1:3] == b[3:5] or c not in book.formulas) else n, c, why) for n, c, why in out]
+    said = collections.Counter(c[0::2] for c, t in book.cells.items() if isinstance(t, str) and c not in book.formulas and len(t) >= 8)
+    for i, (n, c, why) in enumerate(out):      # わけが同じ行に書いてあるもの。疑いを下げて、文も見せる
+        note = next((book.cells[x] for x in book.pick([(c[0], c[1], c[2] + 1, c[1], c[2] + 20)]) if isinstance(book.cells[x], str) and x not in book.formulas and len(book.cells[x]) >= 8 and said[x[0::2]] <= 12), "")
+        if note and n in (92, 95, 84, 90, 85, 74, 72, 66):
+            out[i] = (n - 14, c, f"{why}。同じ行の説明「{short(note, 50)}」（わざとかもしれない）")
+    best: dict[Cell, tuple[int, Cell, str]] = {}
+    for x in out:
+        if x[1] not in best or best[x[1]][0] < x[0]:
+            best[x[1]] = x
+    return sorted(best.values(), key=lambda x: (-x[0], x[1]))
+
+
+def over_name(book: Book, c: Cell) -> str:
+    """見出しの上の段（結合した「5月」など）の文字。左へ6列までさがす。"""
+    rows = text_rows(book, c[0], c[2])
+    top = rows[i - 1] if (i := bisect.bisect_left(rows, c[1])) else 0
+    return next((t for r in range(top - 1, max(0, top - 3), -1) for k in range(c[2], max(0, c[2] - 6), -1) if (t := text_at(book, (c[0], r, k))) and len(t) <= 12), "")
+
+
+def likeness(a: str, b: str) -> float:
+    a, b = squash(a), squash(b)
+    return len(set(a) & set(b)) / len(set(a) | set(b)) if a and b else 0
+
+
+def blank_formulas(book: Book, s: str, k: int, body: list[Cell], put) -> None:
+    """式の並ぶ列で、行に中身があるのに式の無い所（入れ忘れ）。"""
+    if len(body) < 8:
+        return
+    lo, hi = min(body)[1], max(body)[1]
+    rows = {c[1] for c in book.pick([(s, lo, k, hi + 12, k)])}
+    like = {c[2] for c in book.pick([(s, hi, 1, hi, MAX_COL)])}
+    gaps = []
+    for r in range(lo, hi + 13):
+        if r not in rows:
+            have = {c[2] for c in book.pick([(s, r, 1, r, MAX_COL)])}
+            if len(have & like) * 10 >= len(like) * 6 and len(have) >= 3 and not any(PLAIN_TOTAL.fullmatch(book.formulas.get((s, r, x), "")) for x in have) and not TOTAL.search(" ".join(str(book.cells[s, r, x]) for x in have if isinstance(book.cells[s, r, x], str) and (s, r, x) not in book.formulas)):
+                gaps.append(r)
+    if gaps and len(gaps) * 8 <= len(body):
+        for r in gaps:
+            put(90, (s, r, k), f"行に中身があるのに、この列の式が無い（ほかは {short(book.formulas[body[0]], 60)}）")
+
+
+def twins(book: Book, scope: set[Cell], put) -> None:
+    """同じ中身の行が2回ある（二重に入れた明細）。"""
+    per = collections.defaultdict(lambda: collections.defaultdict(list))
+    for c in book.cells:
+        if c not in book.formulas:
+            per[c[0]][c[1]].append(c)
+    inputs = collections.Counter((c[0], c[1]) for c in scope if c not in book.formulas)
+    for s, rows in per.items():
+        seen: dict[tuple, list[int]] = collections.defaultdict(list)
+        for r, cs in rows.items():
+            if len(cs) >= 4 and sum(is_number(book.cells[c]) or countable(book.cells[c]) for c in cs) >= 2:
+                seen[tuple(sorted((c[2], str(book.cells[c])) for c in cs))].append(r)
+        many = [m for m in seen.values() if len(m) > 1]
+        if sum(len(m) - 1 for m in many) * 12 <= sum(map(len, seen.values())):
+            for m in many:
+                for r in sorted(m)[1:]:
+                    if inputs[s, r]:
+                        c = min(c for c in rows[r] if c in scope)
+                        put(94, c, f"{min(m)} 行目とまったく同じ中身の行がある（二重に入れたかもしれない）")
+
+
+def reading(book: Book, way_: dict[Cell, Cell | None], vals: dict[Cell, object]) -> list[str]:
+    """通り道の式を、入口に近い順に、同じ形ごとに1行で。見出しと中身が合っているかを読むため。"""
+    order = {c: i for i, c in enumerate(way_) if c in book.formulas}
+    kinds: dict[tuple, list[Cell]] = collections.defaultdict(list)
+    for c in order:
+        kinds[c[0], c[2], pattern(book.formulas[c], c[1], c[2])].append(c)
+    wide: dict[tuple, list[list[Cell]]] = collections.defaultdict(list)      # 横にも同じ形なら1つに
+    for (s, k, p_), m in kinds.items():
+        wide[s, p_, min(m)[1], len(m)].append(sorted(m))
+    out = []
+    for m in sorted(wide.values(), key=lambda m: min(order[c] for x in m for c in x)):
+        c, n = m[0][0], sum(map(len, m))
+        heads_ = "・".join(dict.fromkeys(t for x in m[:4] if (t := head_name(book, x[0])))) if len(m[0]) > 1 or len(m) > 1 else ""
+        out.append(f"  {a1(c)}{f' など {n}' if n > 1 else ''}（{heads_ or row_name(book, c) or head_name(book, c)}） {short(book.formulas[c], 190)}")
+    return out
+
+
+def rules_written(book: Book) -> list[str]:
+    """ブックの中に書いてある、計算の決まりらしい文。"""
+    out = [(c, t) for c, t in sorted(book.cells.items()) if isinstance(t, str) and c not in book.formulas and len(t) >= 12 and re.search(r"[。、=＝×÷%％]|以上|以下|未満|超え|切り捨て|切り上げ|四捨五入|含|除|ごと|する|ます", t)]
+    few = collections.Counter((c[0], c[2]) for c, _ in out)
+    return [f"  {a1(c)}: {short(t, 130)}" for c, t in out if few[c[0], c[2]] <= 25][:50]
+
+
+def alike_suspects(found: list[tuple[int, Cell, str]]) -> dict[tuple, list]:
+    """同じ列の、同じ理由のものを1つにまとめる。"""
+    merged: dict[tuple, list] = {}
+    for n, x, why in found:
+        merged.setdefault((n, x[0], x[2], re.sub(r"\$?[A-Z]{1,3}\$?\d+|[\d,.]+", "#", why)), []).append((x, why))
+    out: dict[tuple, list] = {}      # 横に並ぶ列で、同じ行が同じ種類なら、それも1つに
+    for (n, s, k, why), m in merged.items():
+        out.setdefault((n, s, tuple(x[1] for x, _ in m), why[:9]), []).extend(m)
+    return out
+
+
+def squash_sheet(t: str) -> str:
+    return q_sheet(t) + "!"
+
+
+def row_values(b: Book, c: Cell) -> list:
+    return [b.cells.get((c[0], c[1], k)) for k in range(c[2] + 1, c[2] + 12)]
+
+
+def missing_kinds(book: Book, scope: set[Cell]) -> list[tuple[Cell, str]]:
+    """明細にある種類が、集計の一覧（SUMIF の条件）に無い。"""
+    asked, boxes = collections.defaultdict(set), collections.defaultdict(set)
+    for c in book.formulas:
+        if re.search(r"(?:SUM|COUNT|AVERAGE)IFS?\(", book.formulas[c], re.I):
+            refs = book.refs(c)[0]
+            words = {squash(str(book.cells[b[:3]])) for b in refs if b[1:3] == b[3:5] and text_at(book, b[:3])} | {squash(x) for x in re.findall(r'"([^"<>=*?]+)"', book.formulas[c])}
+            for b in refs:
+                if b[3] > b[1] and b[2] == b[4]:
+                    asked[b[0], b[2]] |= words
+                    boxes[b[0], b[2]].add(b)
+    out = []
+    for (s, k), words in asked.items():
+        cells = [c for c in book.pick([(s, 1, k, MAX_ROW, k)]) if c in scope and any(inside(c, b) for b in boxes[s, k])]
+        have = collections.defaultdict(list)
+        for c in cells:
+            if t := (str(book.cells[c]) if c not in book.formulas else ""):
+                have[squash(t)].append(c)
+        if len(words & have.keys()) >= 2 and len(words & have.keys()) * 2 >= len(have):
+            for t in have.keys() - words:
+                if t and not re.match(r"\d{4}-\d\d", t):
+                    out.append((have[t][0], f"「{book.cells[have[t][0]]}」は、集計のどの条件にも無い（{len(have[t])} 行が集計から漏れる）"))
+    return out
+
+
+def by_hand(p: Project, book: Book, cell: Cell) -> list[str]:
+    """cell を変えたとき、式では付いて来ない所（直接書いた同じ数、同じ名前、規則・色付け・グラフ・名前の定義・説明の文）。"""
+    out, v = [], book.cells.get(cell)
+    copies: set[Cell] = set()      # 同じ文字・同じ一覧の写し。そこを見ているグラフも挙げる
+    shown: set[str] = set()
+    say = lambda cells, n=6: "、".join(a1(c) + label(book, c) for c in cells[:n]) + (f" ほか {len(cells) - n}" if len(cells) > n else "")
+    text = v if isinstance(v, str) and cell not in book.formulas and not countable(v) else ""
+    if is_number(v) and cell not in book.formulas:
+        near_ = {round(x, 12): how for x, how in ((v, "同じ数"), (1 - v, "1 から引いた数"), (1 + v, "1 に足した数"), (v * 100, "% で書いた数")) if x == v or not (float(x).is_integer() and abs(x) <= 12) and x not in (0, 1, 2, 10, 100)}
+        found = [(near_[round(n, 12)], n, cs) for n, cs in written_numbers(book, v if v not in (0, 1) else None).items() if round(n, 12) in near_]
+        for how, n, cs in found:
+            for b, m in groups(sorted(cs), lambda c: pattern(book.formulas[c], c[1], c[2])):
+                out.append(f"式に直接書いた {n:g}（{how}）: {box_text(b)}{label(book, m[0])}  {short(book.formulas[m[0]], 70)}")
+        quoted = re.compile(rf'"[<>=]*{re.escape(f"{v:g}" if abs(v) < 1e6 else f"{v:.0f}")}"')      # ">30" のように、文字の中に書いた条件
+        for b, m in groups(sorted(c for c, x in book.formulas.items() if quoted.search(x)), lambda c: pattern(book.formulas[c], c[1], c[2])):
+            out.append(f"式の条件に直接書いた数: {box_text(b)}{label(book, m[0])}  {short(book.formulas[m[0]], 110)}")
+        twin = sorted(c for c, x in book.cells.items() if c != cell and c not in book.formulas and is_number(x) and x == v and (v not in (0, 1, 2, 3, 4, 5, 10, 100) or squash(row_name(book, c)) == squash(row_name(book, cell)) != ""))
+        close = [c for c in twin if len(set(squash(row_name(book, c) + head_name(book, c))) & set(squash(row_name(book, cell)))) >= 2] or (twin if len(twin) <= 3 else [])
+        if close:
+            out.append(f"同じ数が直接入っているセル: {say(close)}")
+        shown = {f"{v:g}", f"{v:,}", *({f"{(v - 1) * 100:.6g}%", f"{(v - 1) * 100:.6g}％"} if 1 < v < 2 else set()), *( {f"{v * 100:g}%", f"{v * 100:g}％", f"{v * 10:g}割"} if 0 < abs(v) < 1 else set())}
+        for unit, name in ((10 ** 4, "万"), (10 ** 8, "億"), (1000, "千")):
+            if abs(v) >= unit and float(v / unit * 100).is_integer():
+                shown |= {f"{v / unit:,g}{name}", f"{v / unit:g}{name}"}
+        shown = {t for t in shown if len(t) > 1}
+        note = sorted(c for c, x in book.cells.items() if isinstance(x, str) and c not in book.formulas and not countable(x) and not re.match(r"\d\d:\d\d", x) and any(re.search(rf"(?<![\d.,]){re.escape(t)}(?![\d])", unicodedata.normalize("NFKC", x)) for t in shown))
+        if note:
+            out.append(f"説明の文に、その数が書いてある: {'、'.join(f'{a1(c)}「{short(book.cells[c], 30)}」' for c in note[:6])}")
+    if isinstance(v, str) and cell not in book.formulas and (d := re.match(r"(\d{4})-(\d\d)-(\d\d)", v)):      # 日付。式の DATE(…) と、文の「2026年4月」
+        y, m_, d_ = map(int, d.groups())
+        for b, m in groups(sorted(c for c, x in book.formulas.items() if re.search(rf"DATE\({y},\s*0?{m_},\s*0?{d_}\)|\"[<>=]*{y}[/-]0?{m_}[/-]0?{d_}\"", x, re.I)), lambda c: pattern(book.formulas[c], c[1], c[2])):
+            out.append(f"式に直接書いた同じ日付: {box_text(b)}{label(book, m[0])}  {short(book.formulas[m[0]], 110)}")
+        shown = {f"{y}年{m_}月", f"{y}/{m_}/{d_}", f"{y}/{m_:02}", f"{y}年度"}
+        if note := sorted(c for c, x in book.cells.items() if isinstance(x, str) and c not in book.formulas and any(t in unicodedata.normalize("NFKC", x) for t in shown)):
+            out.append(f"説明の文に、その年月が書いてある: {'、'.join(f'{a1(c)}「{short(book.cells[c], 30)}」' for c in note[:8])}")
+        same_ = sorted(c for c, x in book.cells.items() if c != cell and c not in book.formulas and x == v)
+        if same_ and len(same_) <= 6:
+            out.append(f"同じ日付が直接入っているセル: {say(same_)}")
+    tied: dict[str, list[Cell]] = collections.defaultdict(list)      # 表の範囲を、番地で決めて見ている式。行や列を足すと、届かないことがある
+    if text:
+        for c, x in book.formulas.items():
+            for b in book.refs(c)[0]:
+                if inside(cell, b) and (b[3] - b[1] or b[4] - b[2]) and b[3] - b[1] <= 60 and b[3] < MAX_ROW - 1:
+                    tied[box_text(b)].append(c)
+        for t, cs in sorted(tied.items(), key=lambda x: -len(x[1]))[:6]:
+            per = "、".join(f"{box_text(b)}" for b, _ in groups(cs, lambda c: None)[:4])
+            out.append(f"ここを含む範囲 {t} を見ている式 {len(cs)} 個（種類を足すなら、範囲が届くかを見る）: {per}{' ほか' if len(groups(cs, lambda c: None)) > 4 else ''}")
+    words = [text] if len(text) > 1 else []
+    if text:
+        same_ = sorted(c for c, x in book.cells.items() if c != cell and c not in book.formulas and x == text)
+        copies |= set(same_)
+        for (s, k), m in itertools.groupby(sorted(same_, key=lambda c: (c[0], c[2], c[1])), key=lambda c: (c[0], c[2])):
+            m = list(m)
+            out.append(f"同じ文字のセル: {s}!{get_column_letter(k)} 列に {len(m)} か所（{a1(m[0])}{' から ' + a1(m[-1]) if len(m) > 1 else ''}）")
+        whole = re.compile(rf"(?<![A-Za-z0-9Ａ-Ｚａ-ｚ]){re.escape(text)}(?![A-Za-z0-9Ａ-Ｚａ-ｚ])") if len(text) == 1 and text.isascii() else re.compile(re.escape(text)) if words else re.compile(r"(?!)")
+        part = sorted(c for c, x in book.cells.items() if isinstance(x, str) and c not in book.formulas and x != text and whole.search(x))
+        if part:
+            out.append(f"その文字を含む文: {'、'.join(f'{a1(c)}「{short(book.cells[c], 30)}」' for c in part[:6])}" + (f" ほか {len(part) - 6}" if len(part) > 6 else ""))
+        forms = sorted(c for c, x in book.formulas.items() if f'"{text}"' in x or words and re.search(rf'"[^"]*{re.escape(text)}[^"]*"', x))
+        for b, m in groups(forms, lambda c: pattern(book.formulas[c], c[1], c[2])):
+            out.append(f"式に直接書いた「{text}」: {box_text(b)}{label(book, m[0])}  {short(book.formulas[m[0]], 70)}")
+        if hit := [t for t in book.sheets if text in t]:
+            out.append(f"シートの名前: {'、'.join(hit)}（変えるなら、見ている式・グラフも直す）")
+        friends = {text_at(book, c) for c in book.pick([(cell[0], max(1, cell[1] - 40), cell[2], cell[1] + 40, cell[2])]) if c not in book.formulas} - {"", head_name(book, cell)}      # 同じ一覧の写し
+        lists = collections.defaultdict(set)
+        for c, x in book.cells.items():
+            if isinstance(x, str) and c not in book.formulas and x in friends and (c[0], c[2]) != (cell[0], cell[2]):
+                lists[c[0], "列", c[2]].add(c)
+                lists[c[0], "行", c[1]].add(c)
+        for (s, kind, k), m in sorted(lists.items(), key=str):
+            if len(friends) >= 3 and len({book.cells[c] for c in m}) >= max(3, len(friends) * 0.6) and len(m) <= len(friends) * 1.5:
+                copies |= m
+                out.append(f"同じ一覧の写し: {a1(min(m))}〜{a1(max(m))}（種類を足す・消すなら、ここと隣の式も）")
+    wb = openpyxl.load_workbook(book.path)      # 規則・色付け・メモの中身
+    literal = {f"{x:g}" for x in ((v, 1 - v, 1 + v, v * 100) if is_number(v) else ()) if x not in (0, 1)} | ({text} if text else set())
+    sees = lambda t, s: any(inside(cell, b) for x in re.findall(r"(?:'[^']+'!|[^\s'!=+*/(),&<>^\"-]+!)?\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?", t or "") if (b := parse_ref(x, s)))
+    has = lambda t: any(re.search(rf"(?<![\w.]){re.escape(x)}(?![\w.])", t or "") for x in literal)
+    for ws in wb.worksheets:
+        for d in ws.data_validations.dataValidation if ws.data_validations else ():
+            fs = [str(x) for x in (d.formula1, d.formula2) if x]
+            if any(has(x) or text and text in x for x in fs):
+                out.append(f"入力規則 {q_sheet(ws.title)}!{d.sqref} に直接書いてある: {short(' '.join(fs), 60)}")
+            elif any(sees(x, ws.title) for x in fs):
+                out.append(f"入力規則 {q_sheet(ws.title)}!{d.sqref} の候補が、ここを見ている（行を足すなら範囲も広げる）: {short(' '.join(fs), 60)}")
+        for cf in ws.conditional_formatting:
+            for r in cf.rules:
+                fs = [str(x) for x in r.formula]
+                if any(has(x) for x in fs) or text and text in (r.text or ""):
+                    out.append(f"条件付き書式 {q_sheet(ws.title)}!{cf.sqref} に直接書いてある: {short(' '.join(fs), 60)}")
+                elif any(sees(x, ws.title) for x in fs):
+                    out.append(f"条件付き書式 {q_sheet(ws.title)}!{cf.sqref} が、ここを見ている: {short(' '.join(fs), 60)}")
+        for row in ws._cells.values():
+            if row._comment and literal and any(x in row._comment.text for x in literal | ({f"{v * 100:g}%"} if is_number(v) and 0 < abs(v) < 1 else set()) if len(x) > 1):
+                out.append(f"メモ {q_sheet(ws.title)}!{row.coordinate}: {short(row._comment.text, 40)}")
+    wb.close()
+    for (s, k), t in book.names.items():
+        if has(t) and "!" not in t or sees(t, s or cell[0]) and k not in ("印刷範囲", "印刷タイトル行", "印刷タイトル列"):
+            out.append(f"名前の定義「{k}」: {short(t, 60)}")
+    for t in chart_texts(book.path):
+        if t.startswith("参照 ") and sees(t[3:], cell[0]):
+            out.append(f"グラフが、ここを含む範囲を見ている: {t[3:]}")
+        elif t.startswith("参照 ") and (b := parse_ref(t[3:], cell[0])) and sum(inside(c, b) for c in copies) >= 2:
+            out.append(f"グラフが、同じ一覧の写しを見ている: {t[3:]}")
+        elif not t.startswith("参照 ") and (text and len(text) > 1 and text in t or any(re.search(rf"(?<![\d.,]){re.escape(x)}(?![\d])", unicodedata.normalize("NFKC", t)) for x in shown)):
+            out.append(f"グラフか図形の文字: 「{short(t, 40)}」")
+    return list(dict.fromkeys(out))
+
+
+def trace(p: Project, book: Book, refs: list[str], page: int, limit: int) -> str:
+    """セルを1つ指すと、おかしいときの原因の候補と、変えたいときに直す所を出す。"""
+    out: list[str] = []
+    vals = p.values(book)[0] or {}
+    old_changes: list[tuple[int, str, set[Cell]]] = []      # 版ごとの、変わったセル
+    kept = [v for v in p.state["versions"] if v["kind"] != WIP and p.stored(v["n"], p.state["book"]).exists()][-6:]
+    for a, b in zip(kept, kept[1:]):
+        if a["files"].get(p.state["book"]) != b["files"].get(p.state["book"]):
+            old_changes.append((b["n"], b["message"], set(changes(Book(p.book_at(a["n"])), Book(p.book_at(b["n"]))))))
+    for ref in refs:
+        b = parse_ref(ref, None)
+        if not b or b[0] not in book.sheets:
+            raise Stop(f"「{ref}」が分からない。シート!セル の形で書く（例: trace 集計!C5）")
+        c = b[:3]
+        head = f"# {a1(c)}{label(book, c)} = {result_text(plain_result(vals.get(c)) if c in book.formulas else book.cells.get(c, ''))}"
+        out.append(head + (f"  （{short(book.formulas[c], 80)}）" if c in book.formulas else ""))
+        if c in book.formulas:
+            way_ = sources(book, c)
+            deep = lambda x: 1 + deep(way_[x]) if way_[x] else 0
+            path_ = lambda x: [x, *path_(way_[x])] if way_[x] else [x]
+            when = {x: (n, m) for n, m, cs in old_changes for x in cs if x in way_}
+            found = suspects(book, vals, set(way_))
+            found = sorted(((n + (12 if x in when else 0), x, why + (f"。版 {when[x][0]}「{short(when[x][1], 20)}」で変わった所" if x in when else "")) for n, x, why in found), key=lambda t: (-t[0], t[1]))
+            out.append(f"\n■ この数字がおかしいとき: 見る順（たどったセル {len(way_) - 1} 個、シート {len({x[0] for x in way_})} 枚の中から）")
+            shown = 0
+            merged = alike_suspects(found)
+            for (n, *_), m in list(merged.items())[:12]:
+                x, why = m[0]
+                line = path_(x) if x in way_ else [x]
+                shown += 1
+                out.append(f"  {shown}. {a1(x)}{f' ほか {len(m) - 1} か所（{a1(m[-1][0])} まで）' if len(m) > 1 else ''}{label(book, x)}: {why}")
+                if len(line) > 1:
+                    out.append(f"     つながり: {' → '.join(a1(y) for y in (line if len(line) <= 6 else [*line[:3], line[-2], line[-1]]))}")
+            if len(merged) > 12:
+                out.append(f"  ほか {len(merged) - 12} 件（疑わしさは低い）")
+            if not merged:
+                out.append("  形のおかしい所は見つからない。下の「もとの数」が正しいかを見る")
+            roots = [x for x in way_ if x not in book.formulas]
+            by = collections.defaultdict(list)
+            for x in roots:
+                by[x[0], x[2]].append(x)
+            few_ = [x for (sh, k), m in sorted(by.items()) for x in m if len(m) <= 6 and is_number(book.cells[x])]
+            if few_:
+                out.append("  設定などの値（これが正しいかは、道具には分からない）: " + "、".join(f"{a1(x)}{label(book, x)} = {result_text(book.cells[x])}" for x in few_[:12]) + (f" ほか {len(few_) - 12}" if len(few_) > 12 else ""))
+            out.append("  もとの数（直接入れたもの）: " + "、".join(box_text((s, min(m)[1], k, max(m)[1], k)) + (f"（{h}）" if (h := head_name(book, m[0])) else "") for (s, k), m in sorted(by.items())[:10]) + (f" ほか {len(by) - 10} 列" if len(by) > 10 else ""))
+            read_, said = reading(book, way_, vals), rules_written(book)
+            if when:
+                out.append("  最近この数字に関わる所が変わった版: " + "、".join(f"版 {n}「{short(m, 24)}」（{len(cs & way_.keys())} セル）" for n, m, cs in old_changes if cs & way_.keys()))
+            out.append(f"\n■ 通り道の式 {len(read_)} 種類（入口に近い順）。上の候補が違うときは、見出し・下の決まりの文と、式の中身が合っているかを1つずつ読む（引く列、足し引き、割る数、以上と超える、端数のけた、範囲、見るシート）")
+            out += read_[:150] + ([f"  ほか {len(read_) - 150} 種類"] if len(read_) > 150 else [])
+            if said:
+                out += ["\n■ ブックに書いてある決まり", *said]
+        dep = book.dependents({c})
+        out.append(f"\n■ ここを変えるとき")
+        if dep:
+            per = collections.Counter(x[0] for x in dep)
+            last = sorted(x for x in dep if x not in book.used)[:6]
+            out.append(f"  自動で変わる所（直さなくてよい）: 式 {len(dep)} 個（{'、'.join(f'{s} {n}' for s, n in per.most_common(8))}）" + (f"。行き着く先: {'、'.join(a1(x) + label(book, x) for x in last)}" if last else ""))
+        else:
+            out.append("  ここを見ている式は無い")
+        hand = by_hand(p, book, c)
+        out.append("  式では付いて来ない所（自分で直すか、そのままでよいかを決める）:" if hand else "  式では付いて来ない所: 見つからない")
+        out += [f"  ・{x}" for x in hand[:40]] + ([f"  ・ほか {len(hand) - 40} 件"] if len(hand) > 40 else [])
+        out.append("")
+    got = pages("\n".join(out).split("\n"), limit)
+    if not 1 <= page <= len(got):
+        raise Stop(f"{len(got)} ページまで")
+    return "\n".join(got[page - 1]) + end(page, len(got), f"同じ命令に --page {page + 1}")
+
 
 
 def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = None, easy: bool = False) -> tuple[list[str], list[str], list[str]]:
@@ -6004,6 +6594,9 @@ def command(a: argparse.Namespace) -> int:
             print("■ まだ仕上がっていない。ブックの直しが版になっていないので、続けて done \"何をなぜ変えたか\" を動かす")
         return code
     rules, items = read_spec(root)
+    if a.cmd == "trace":
+        print(trace(p, book, a.cells, a.page, a.max))
+        return 0
     if a.cmd == "brief":
         if a.files:
             print(write_files(p, book, rules, items, a.ask, a.id or [], a.max))
@@ -6116,6 +6709,7 @@ def main(argv: list[str] | None = None) -> int:
     add("brief", (["ask"], {"nargs": "?", "default": "（書いていない）"}), (["--id"], {"nargs": "+"}), (["--page"], {"type": int, "default": 1}), (["--cell"], {"nargs": "+"}),
         (["--find"], {"nargs": "+"}), (["--code"], {"nargs": "+"}), (["--files"], {"action": "store_true"}), (["--max"], {"type": int, "default": PAGE}))
     add("impact")
+    add("trace", (["cells"], {"nargs": "+"}), (["--page"], {"type": int, "default": 1}), (["--max"], {"type": int, "default": PAGE}))
     add("fix")
     add("done", (["message"], {}), (["--removed-ok"], {"metavar": "理由"}))
     add("code", (["--end"], {"action": "store_true"}), (["--keep-book"], {"action": "store_true"}))
