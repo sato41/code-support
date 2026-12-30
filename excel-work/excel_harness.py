@@ -294,6 +294,9 @@ def read_rich_text(source) -> list:
 def parse_cell(self, element, inner=WorkSheetParser.parse_cell):
     got = inner(self, element)
     v = got["value"]
+    if got["data_type"] == "e" and element.get("t", "n") == "n" and (raw := next((x.text for x in element if x.tag.endswith("}v")), None)):      # 日付の書式のセルに入った、日付にならない数（20260401 など）。openpyxl はエラーに変えてしまう
+        got["value"], got["data_type"] = (float(raw) if re.search(r"[.eE]", raw) else int(raw)), "n"
+        v = got["value"]
     if isinstance(v, ArrayFormula) and element.get("cm", "0") != "0":
         v.spill = True
     elif type(v) is str and got["data_type"] == "s" and (node := next((x for x in element if x.tag.endswith("}is")), None)) is not None:
@@ -1046,20 +1049,31 @@ def groups(cells, key=lambda c: None) -> list[tuple[Box, list[Cell]]]:
 
 CANNOT_KEEP = {"会話型のコメント": "（返信のつながりは、ここでは残せない。文字は普通のメモとして残る。それでよいかを本人に聞く。困るなら、このブックは本人が Excel で直す）",
                "SmartArt": "（組織図などの SmartArt は、ここでは残せない。無くなってよいかを本人に聞く。困るなら、このブックは本人が Excel で直す）"}
+CANNOT_KEEP |= {k: "（ここでは残せない。無くなってよいかを本人に聞く。困るなら、このブックは本人が Excel で直す）" for k in (
+    "フォーム部品", "スライサー", "タイムライン", "外部接続", "新しい形のグラフ（ウォーターフォールなど）", "セルの中のチェックボックスなど", "埋め込んだ書類", "セルの中の画像や、株価などのデータ型", "編集を許可する範囲")}
+# openpyxl が書き直すか、無くても中身も見た目も変わらない部品。ここに無い種類が減ったら、知らない部品でも止める
+HARMLESS = re.compile(r"\[Content_Types\]\.xml|.*\.rels|docProps/.+|customXml/.+|docMetadata/.+|xl/(?:workbook|styles|sharedStrings|calcChain|metadata)\.xml|xl/theme/.+|xl/persons/.+|xl/printerSettings/.+|xl/externalLinks/.+"
+                      r"|xl/charts/(?:style|colors)\d*\.xml|xl/charts/chart\d+\.xml|xl/drawings/.+|xl/(?:worksheets|chartsheets)/[^/]+\.xml|xl/pivotCache/.+|xl/slicerCaches/.+|xl/timelineCaches/.+|xl/richData/.+|xl/activeX/.+\.bin")
 
 
 def parts(path: Path) -> collections.Counter:
     """openpyxl などで保存し直すと黙って落ちやすい部品の数。"""
     kinds = {"グラフ": r"xl/charts/chart\d+\.xml", "画像": r"xl/media/.+", "ピボット": r"xl/pivotTables/.+\.xml",
              "マクロ": r"xl/vbaProject\.bin", "スライサー": r"xl/slicers/.+\.xml", "表": r"xl/tables/.+\.xml",
-             "コメント": r"xl/comments.*\.xml", "会話型のコメント": r"xl/threadedComments/.*\.xml", "SmartArt": r"xl/diagrams/data\d+\.xml", "フォーム部品": r"xl/ctrlProps/.+", "外部接続": r"xl/connections\.xml", "新しい形のグラフ（ウォーターフォールなど）": r"xl/charts/chartEx\d+\.xml", "セルの中のチェックボックスなど": r"xl/featurePropertyBag/.+"}
+             "コメント": r"xl/comments.*\.xml", "会話型のコメント": r"xl/threadedComments/.*\.xml", "SmartArt": r"xl/diagrams/data\d+\.xml", "フォーム部品": r"xl/ctrlProps/.+", "外部接続": r"xl/connections\.xml", "新しい形のグラフ（ウォーターフォールなど）": r"xl/charts/chartEx\d+\.xml", "セルの中のチェックボックスなど": r"xl/featurePropertyBag/.+",
+             "タイムライン": r"xl/timelines/.+\.xml", "埋め込んだ書類": r"xl/embeddings/.+", "セルの中の画像や、株価などのデータ型": r"xl/richData/(?:rdrichvalue|richValueRel)\.xml"}
     tags = {"入力規則": rb"<(?:x14:)?dataValidation[ >]", "条件付き書式": rb"<(?:x14:)?cfRule[ >]", "シート保護": rb"<sheetProtection[ >]",
-            "図形": rb"<xdr:(?:sp|cxnSp|grpSp)[ >]", "スパークライン": rb"<x14:sparkline>"}
+            "図形": rb"<xdr:(?:sp|cxnSp|grpSp)[ >]", "スパークライン": rb"<x14:sparkline>", "グラフの中の図形": rb"<cdr:(?:sp|cxnSp|grpSp|pic)[ >]",
+            "編集を許可する範囲": rb"<protectedRange[ >]", "手で入れた改ページ": rb"<brk[ >]"}
     out: collections.Counter = collections.Counter()
     with zipfile.ZipFile(path) as z:
         for n in z.namelist():
+            known = False
             for k, rx in kinds.items():
-                out[k] += bool(re.fullmatch(rx, n))
+                if re.fullmatch(rx, n):
+                    out[k], known = out[k] + 1, True
+            if not known and not n.endswith("/") and not HARMLESS.fullmatch(n):
+                out[f"そのほかの部品（{posixpath.dirname(n) or n}）"] += 1
             if re.match(r"xl/(worksheets|drawings)/[^/]+\.xml$", n):
                 data = z.read(n)
                 for k, rx in tags.items():
@@ -1340,6 +1354,34 @@ def same_look(note: dict, was: dict) -> bytes:
     return box[:end] + more + box[end:]
 
 
+def auto_rows(old: Path, new: Path) -> None:
+    """作成用のコードは、行の高さを全部「手で決めた高さ」にする。前のブックで Excel が自動で決めていた高さの行は、自動に戻す。"""
+    row = re.compile(rb"<row\b[^>]*>")
+    ht = lambda x: float(m[1]) if (m := re.search(rb'\bht="([\d.]+)"', x)) else None
+    files = {}
+    with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
+        was, now = drawings(a), drawings(b)
+        for s, (part, _) in now.items():
+            if s not in was:
+                continue
+            lines = [x for x in row.findall(a.read(was[s][0])) if b"ht=" in x]
+            fixed = {ht(x) for x in lines if re.search(rb'customHeight="(?:1|true)"', x)}
+            auto = {ht(x) for x in lines} - fixed
+            if not auto:
+                continue
+            data = b.read(part)
+            to = row.sub(lambda m: re.sub(rb'\s*customHeight="(?:1|true)"', b"", m[0]) if ht(m[0]) in auto else m[0], data)
+            if to != data:
+                files[part] = to
+        if not files:
+            return
+        tmp = new.with_name(new.name + ".tmp")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as c:
+            for i in b.infolist():
+                c.writestr(i, files.get(i.filename) or b.read(i))
+    tmp.replace(new)
+
+
 def even_columns(path: Path) -> int:
     """列の幅の定義が重なったシートを直す。道具を読み込まずに保存したブックや、作成用のコードが作ったブックのため。"""
     files = {}
@@ -1495,6 +1537,19 @@ def keep_looks(raw: bytes, now: bytes) -> bytes:
     return b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + ET.tostring(b)
 
 
+def add_note(chart: bytes, id_: str) -> bytes:
+    """グラフの中身に、中に描いた図形へのつながりを書く。"""
+    tree = ET.fromstring(chart)
+    if tree.find(f"{C_NS}userShapes") is not None:
+        return chart
+    line = f'<c:userShapes xmlns:c="{C_NS[1:-1]}" xmlns:r="{R_NS}" r:id="{id_}"/>'.encode()
+    end = re.search(rb"</(?:\w+:)?chartSpace>\s*$", chart)
+    at = end.start() if end else -1
+    if len(tree) and tree[-1].tag == f"{C_NS}extLst":      # 拡張は、いつも最後
+        at = max(m.start() for m in re.finditer(rb"<(?:\w+:)?extLst\b", chart))
+    return chart[:at] + line + chart[at:] if at > 0 else chart
+
+
 def put_back_charts(old: Path, new: Path) -> int:
     """openpyxl で保存すると、グラフの見た目の一部が黙って落ちる。AI が触っていないグラフは、前のブックの中身をそのまま戻す。参照だけ直したものは、参照だけを差し替える。"""
     if not by_openpyxl(new):
@@ -1505,11 +1560,13 @@ def put_back_charts(old: Path, new: Path) -> int:
         if not any(was.values()) or not any(now.values()):
             return 0
         back = renamed_sheets(Book(old), Book(new)) if any(x not in was for x in now) else {}
+        more: dict[str, bytes] = {}      # グラフの中に描いた図形の部品
         for sheet, parts_ in now.items():
-            left, first = [], {}      # first: 元の並び順 → グラフ
+            left, first, from_ = [], {}, {}      # first: 元の並び順 → グラフ、from_: 中身 → 元の部品
             for n in was.get(back.get(sheet, sheet), []):
                 try:
                     left.append((a.read(n), *chart_core(a.read(n))))
+                    from_[left[-1][0]] = n
                     first[len(left) - 1] = left[-1]
                 except Exception:      # openpyxl が読めない形のグラフ
                     pass
@@ -1535,9 +1592,16 @@ def put_back_charts(old: Path, new: Path) -> int:
                             data = CHART_F.sub(lambda m: m[1] + html.escape(next(to), quote=False).encode("utf-8") + m[3], data)
                             data = re.sub(rb"<c:(numCache|strCache|multiLvlStrCache)>.*?</c:\1>", b"", data, flags=re.S)      # 前の範囲の値の控え
                 elif same_count and first[k] in left:
-                    data = keep_looks(first[k][0], raw)
+                    hit = first[k]
+                    data = keep_looks(hit[0], raw)
                 else:
                     continue
+                if note := next((t for kind, t in rels_of(a, from_[hit[0]]).values() if kind.endswith("/chartUserShapes") and t in a.namelist() and not rels_of(a, t)), None):      # 画像を含むものは、画像の部品も要るので戻せない
+                    part = next(f"xl/drawings/chartshapes{x}.xml" for x in range(1, 9999) if f"xl/drawings/chartshapes{x}.xml" not in more and f"xl/drawings/chartshapes{x}.xml" not in b.namelist())
+                    if (with_note := add_note(data, "rIdShapes")) != data and rels_name(n) not in b.namelist():
+                        data = with_note
+                        more[part] = a.read(note)
+                        more[rels_name(n)] = f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdShapes" Type="{R_NS}/chartUserShapes" Target="/{part}"/></Relationships>'.encode()
                 if data != raw:
                     ET.fromstring(data)
                     chart_core(data)
@@ -1546,9 +1610,16 @@ def put_back_charts(old: Path, new: Path) -> int:
             return 0
         tmp = new.with_name(new.name + ".tmp")
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as c:
+            if more:
+                files["[Content_Types].xml"] = b.read("[Content_Types].xml").replace(b"</Types>", "".join(
+                    f'<Override PartName="/{x}" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chartshapes+xml"/>' for x in more if x.startswith("xl/drawings/chartshapes")).encode() + b"</Types>")
             for i in b.infolist():
                 c.writestr(i, files.get(i.filename) or b.read(i))
+            for x, v in more.items():
+                c.writestr(x, v)
     try:
+        for x in files.values():
+            ET.fromstring(x)
         openpyxl.load_workbook(io.BytesIO(tmp.read_bytes())).close()
     except Exception:
         tmp.unlink()
@@ -1896,6 +1967,7 @@ class Project:
             if self.state["versions"]:
                 put_back_charts(self.base(), out)
                 put_back_details(self.base(), out)
+                auto_rows(self.base(), out)
             even_columns(out)
             new = Book(out)
             if now and not old:
@@ -2692,6 +2764,19 @@ def way(a, b) -> str:
     return "別の種類の値にした"
 
 
+def blanks_left(new: Book, s: str, k: int, put: list[int]) -> list[str]:
+    """列をまとめて埋めたのに、空のまま残った行。"""
+    put = sorted(put)
+    if len(put) < 3 or k < 2:
+        return []
+    top, end = put[0], put[-1]
+    beside = [r for r in range(top, end + 60) if (s, r, k) not in new.cells and (s, r, k - 1) in new.cells and (s, r, 1 if k > 2 else k - 1) in new.cells and not TOTAL.search(row_name(new, (s, r, k)))]
+    beside = [r for r in beside if r < end or all((s, x, k - 1) in new.cells for x in range(end, r))]
+    if not beside or len(beside) >= len(put):
+        return []
+    return [f"まとめて入れた {get_column_letter(k)} 列（{s}!{get_column_letter(k)}{top}〜{end}）に、空のままの行が {len(beside)} ある: " + "、".join(a1((s, r, k)) + label(new, (s, r, k)) for r in beside[:4]) + "。入れ忘れでないかを見る"]
+
+
 def odd_changes(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Cell]) -> list[str]:
     """列をまとめて変えたとき、大勢と違う変わり方をした少数のセルと、空のまま残った行。画面の見本に入らないので、必ず出す。"""
     out, came, cols = [], set(gone.values()), collections.defaultdict(list)
@@ -2735,14 +2820,11 @@ def odd_changes(old: Book, new: Book, ch: dict[Cell, tuple], gone: dict[Cell, Ce
             for w, m in few:
                 what = "もとの中身を書きつぶした" if most == "空の所に入れた" and w != "消した" else f"ほとんどは{most}のに、{w}"
                 out.append(f"{what}: " + "、".join(f"{a1(c)}「{short(old.cells.get(c, '（空）'), 30)}」→「{short(new.cells.get(c, '（空）'), 30)}」" for c in m[:4]) + (f" ほか {len(m) - 4}" if len(m) > 4 else "") + "。よいかを見る")
-        put = sorted(c[1] for c in kinds.get("空の所に入れた", []))
-        if len(put) < 3:
-            continue
-        top, end = put[0], put[-1]
-        beside = [r for r in range(top, end + 60) if (s, r, k) not in new.cells and (s, r, k - 1) in new.cells and (s, r, 1 if k > 2 else k - 1) in new.cells and not TOTAL.search(row_name(new, (s, r, k)))]
-        beside = [r for r in beside if r < end or all((s, x, k - 1) in new.cells for x in range(end, r))]
-        if beside and k > 1 and len(beside) < len(put):
-            out.append(f"まとめて入れた {get_column_letter(k)} 列（{s}!{get_column_letter(k)}{top}〜{end}）に、空のままの行が {len(beside)} ある: " + "、".join(a1((s, r, k)) + label(new, (s, r, k)) for r in beside[:4]) + "。入れ忘れでないかを見る")
+        out += blanks_left(new, s, k, sorted(c[1] for c in kinds.get("空の所に入れた", [])))
+    for s in sorted({c[0] for c in ch if c[0] in old.sheets and c[0] in new.sheets}):      # 途中に差し込んだ列。前の同じ番地には、別の列の値があった
+        for k in sorted({c[2] for c in ch if c[0] == s and c in new.cells} - set(lined_up(old, new, s)[1].values())):
+            if (s, k) not in cols or not any(m.startswith("まとめて入れた") and f"（{s}!{get_column_letter(k)}" in m for m in out):
+                out += blanks_left(new, s, k, [c[1] for c in new.pick([(s, 2, k, MAX_ROW, k)]) if c not in new.formulas and head_name(new, c)])
     return out
 
 
@@ -4646,7 +4728,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
     gone_rules = [x for x in extra_rules(p.look_base()) if x not in extra_rules(p.book_path)] if after["条件付き書式"] < before["条件付き書式"] or b"x14:cfRule" in b"".join(sheets_of(p.look_base())) else []
     if gone_rules and after["条件付き書式"] >= before["条件付き書式"]:      # ほかの規則を足したので、数では分からない
         after["条件付き書式"] = before["条件付き書式"] - len(gone_rules)
-    lost = [f"{k} {before[k]}→{after[k]}" + (f"（{'、'.join(gone_rules[:5])}。ここでは残せない。無くなるか、見た目が変わってよいかを本人に聞く）" if k == "条件付き書式" and gone_rules else CANNOT_KEEP.get(k, "")) for k in before if after[k] < before[k]]
+    lost = [f"{k} {before[k]}→{after[k]}" + (f"（{'、'.join(gone_rules[:5])}。ここでは残せない。無くなるか、見た目が変わってよいかを本人に聞く）" if k == "条件付き書式" and gone_rules else CANNOT_KEEP.get(k, "") or (CANNOT_KEEP["埋め込んだ書類"] if k.startswith("そのほかの部品") else "")) for k in before if after[k] < before[k]]
     gone = moves(old, book, ch)
     if gone:
         steps = collections.Counter((c[0], d[1] - c[1], d[2] - c[2]) for c, d in gone.items())
@@ -5805,7 +5887,10 @@ def command(a: argparse.Namespace) -> int:
         if py and p.source:
             print("この版は、コードで直していた頃のもの。直すのは 作成_….py.txt だけになる。Excel を直接直すなら、先に code --end")
         print(f"版 {v['n']} の中身に戻した（{'、'.join(v['files'])}）" + (f"。戻す前の中身の控え: {kept}" if kept else ""))
-        return finish(Project(root), f"版 {v['n']} に戻した", None) if v["kind"] != WIP else 0
+        if v["kind"] == WIP:
+            print("これは点検前の控え。続けて直すか、このままでよければ done を動かして仕上げる")
+            return 0
+        return finish(Project(root), f"版 {v['n']} に戻した", None)
     if a.cmd in ("save", "done") and not a.message.strip():
         raise Stop("何をなぜ変えたかを書く")
     if a.cmd == "save" and a.wip:      # 壊れて開けないブックや動かない .py でも控えられるよう、中身は読まない

@@ -405,7 +405,7 @@ def lost_parts(path):
         sp = ext = 0
         for x in names:
             if x.startswith("xl/drawings/drawing"):
-                sp += len(re.findall(rb"<xdr:(?:sp|cxnSp|grpSp)[ >]", z.read(x)))
+                sp += len(re.findall(rb"<(?:xdr|cdr):(?:sp|cxnSp|grpSp)[ >]", z.read(x)))
             elif x.startswith("xl/worksheets/sheet"):
                 ext += bool(re.search(rb"<x14:(conditionalFormatting|dataValidation|sparkline)", z.read(x)))
         out += [f"図形・テキストボックス {sp} 個"] * bool(sp) + [f"新しい形の条件付き書式・入力規則・スパークライン（{ext} シート）"] * bool(ext)

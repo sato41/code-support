@@ -5856,3 +5856,122 @@ def test_column_filled_one_row_off_looks_different(tmp_path, monkeypatch, capsys
         seen.append([x for x in capsys.readouterr().out.splitlines() if x.startswith("  表!C")])
         monkeypatch.chdir(tmp_path)
     assert seen[0] != seen[1] and all(f"（{n}・分類）: （空） → {kind[n]}" in "".join(seen[0]) for n in {re.search(r"（(\S+)・分類）", x)[1] for x in seen[0] if "・分類" in x}), seen
+
+
+def chart_with_notes():
+    """グラフの中に、テキストボックスと矢印を描いたブック（Excel が書く形）。"""
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    c = BarChart()
+    c.add_data(Reference(wb["明細"], min_col=2, min_row=1, max_row=4), titles_from_data=True)
+    wb["明細"].add_chart(c, "H2")
+    wb.save("book.xlsx")
+
+    def excel(files):
+        main, rel = "http://schemas.openxmlformats.org/drawingml/2006", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        x = files["xl/charts/chart1.xml"].decode()
+        files["xl/charts/chart1.xml"] = re.sub(r"</((?:\w+:)?)chartSpace>", lambda m: f'<c:userShapes xmlns:c="{main}/chart" xmlns:r="{rel}" r:id="rId3"/>' + m[0], x).encode()
+        files["xl/charts/_rels/chart1.xml.rels"] = f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId3" Type="{rel}/chartUserShapes" Target="../drawings/drawing9.xml"/></Relationships>'.encode()
+        at = lambda a, b: f"<cdr:from><cdr:x>{a}</cdr:x><cdr:y>{a}</cdr:y></cdr:from><cdr:to><cdr:x>{b}</cdr:x><cdr:y>{b}</cdr:y></cdr:to>"
+        files["xl/drawings/drawing9.xml"] = (f'<c:userShapes xmlns:c="{main}/chart" xmlns:a="{main}/main" xmlns:cdr="{main}/chartDrawing"><cdr:relSizeAnchor>{at(0.1, 0.3)}<cdr:sp macro="" textlink=""><cdr:nvSpPr><cdr:cNvPr id="2" name="T"/><cdr:cNvSpPr txBox="1"/></cdr:nvSpPr><cdr:spPr/>'
+            f'<cdr:txBody><a:bodyPr/><a:p><a:r><a:t>単位: 千</a:t></a:r></a:p></cdr:txBody></cdr:sp></cdr:relSizeAnchor><cdr:relSizeAnchor>{at(0.5, 0.6)}<cdr:cxnSp macro=""><cdr:nvCxnSpPr><cdr:cNvPr id="3" name="A"/><cdr:cNvCxnSpPr/></cdr:nvCxnSpPr><cdr:spPr/></cdr:cxnSp></cdr:relSizeAnchor></c:userShapes>').encode()
+        files["[Content_Types].xml"] = files["[Content_Types].xml"].replace(b"</Types>", b'<Override PartName="/xl/drawings/drawing9.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chartshapes+xml"/></Types>')
+    repack("book.xlsx", excel)
+    set_app("book.xlsx", "Microsoft Excel")
+
+
+@needs_office
+def test_shapes_drawn_inside_a_chart_come_back(tmp_path, monkeypatch, capsys):
+    import zipfile
+    monkeypatch.chdir(tmp_path)
+    chart_with_notes()
+    assert h.parts(Path("book.xlsx"))["グラフの中の図形"] == 2
+    assert h.main(["brief", "x"]) == 0
+    for k in (11, 12, 13):
+        wb = openpyxl.load_workbook("book.xlsx")
+        wb["明細"]["C2"] = k
+        if k == 13:      # グラフの範囲も直す
+            wb["明細"]._charts[0].series[0].val.numRef.f = "'明細'!$B$2:$B$3"
+        wb.save("book.xlsx")
+        capsys.readouterr()
+        assert h.main(["done", f"{k}"]) == 0, capsys.readouterr().out
+        assert h.parts(Path("book.xlsx"))["グラフの中の図形"] == 2
+        with zipfile.ZipFile("book.xlsx") as z:
+            names = z.namelist()
+            assert len(names) == len(set(names)) and "単位: 千" in "".join(z.read(n).decode() for n in names if "chartshapes" in n) and z.read("[Content_Types].xml").count(b"chartshapes+xml") == 1
+            assert not h.repair_forms(h.Book(Path("book.xlsx")))
+
+
+@needs_office
+def test_any_lost_part_is_stopped_even_if_unknown(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    repack("book.xlsx", lambda f: f.update({"xl/embeddings/oleObject1.bin": b"x", "xl/somethingNew/thing1.xml": b"<x/>", "xl/calcChain.xml": b"<x/>", "customXml/item1.xml": b"<x/>",
+                                            "xl/worksheets/sheet1.xml": f["xl/worksheets/sheet1.xml"].replace(b"</sheetData>", b'</sheetData><protectedRanges><protectedRange sqref="B2" name="r"/></protectedRanges>')}))
+    set_app("book.xlsx", "Microsoft Excel")
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["C2"] = 11
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "直した"]) == 1
+    out = capsys.readouterr().out
+    assert all(x in out for x in ("埋め込んだ書類 1→0（ここでは残せない", "そのほかの部品（xl/somethingNew） 1→0", "編集を許可する範囲 1→0")) and "calcChain" not in out and "customXml" not in out, out
+    assert h.main(["done", "直した", "--removed-ok", "無くてよい"]) == 0
+
+
+@needs_office
+def test_number_too_big_for_a_date_is_kept(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["F2"] = 20260401
+    wb["明細"]["F2"].number_format = "yyyy/m/d"
+    wb.save("book.xlsx")
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    assert wb["明細"]["F2"].value == 20260401
+    wb["明細"]["C2"] = 11
+    wb.save("book.xlsx")
+    assert h.main(["done", "直した"]) == 0, capsys.readouterr().out
+    assert ">20260401<" in read_part("book.xlsx", "xl/worksheets/sheet1.xml")
+
+
+@needs_office
+def test_code_keeps_automatic_row_heights(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"].row_dimensions[2].height = 60
+    wb.save("book.xlsx")
+    repack("book.xlsx", lambda f: f.update({"xl/worksheets/sheet1.xml": re.sub(rb'<row r="3"', b'<row r="3" ht="37.5"', f["xl/worksheets/sheet1.xml"])}))
+    set_app("book.xlsx", "Microsoft Excel")
+    assert h.main(["brief", "x"]) == 0 and h.main(["code"]) == 0
+    part = next(x for x in Path(".").glob("作成_*.py.txt") if "'C2'" in x.read_text(encoding="utf-8") or "C2" in x.read_text(encoding="utf-8"))
+    text = part.read_text(encoding="utf-8")
+    line = next(x for x in text.splitlines()[::-1] if ".row_dimensions" in x)
+    part.write_text(text.replace(line, line + "\n" + line[:len(line) - len(line.lstrip())] + "ws['G9'] = 'メモ'"), encoding="utf-8")
+    assert h.main(["done", "メモを足した"]) == 0 and h.main(["code", "--end"]) == 0, capsys.readouterr().out
+    rows = {int(re.search(r'\br="(\d+)"', x)[1]): x for x in re.findall(r"<row [^>]*>", read_part("book.xlsx", "xl/worksheets/sheet1.xml"))}
+    assert 'ht="37.5"' in rows[3] and "customHeight" not in rows[3] and 'customHeight="1"' in rows[2], rows
+
+
+@needs_office
+def test_blanks_in_an_inserted_column_are_told(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    names = ["鉛筆", "ノート", "電池"]
+
+    def make_(gap, skip=""):
+        c = "D" if gap else "C"
+        write_book({"表!A1": "日", "表!B1": "品", f"表!{c}1": "数", **{f"表!A{r}": f"{r}日" for r in range(2, 32)}, **{f"表!B{r}": names[r % 3] for r in range(2, 32)}, **{f"表!{c}{r}": r * 5 for r in range(2, 32)}, "表!A32": "計", f"表!{c}32": f"=SUM({c}2:{c}31)",
+                    **({"表!C1": "分類", **{f"表!C{r}": "文具" for r in range(2, 32) if names[r % 3] != skip}} if gap else {})})
+    make_(False)
+    assert h.main(["brief", "x"]) == 0
+    make_(True, "電池")
+    capsys.readouterr()
+    h.main(["done", "分類を足した"])
+    assert "まとめて入れた C 列（表!C3〜31）に、空のままの行が 9 ある" in (out := capsys.readouterr().out) and out.count("空のままの行") == 1, out
+    assert h.main(["restore", "1"]) == 0
+    make_(True)
+    capsys.readouterr()
+    assert h.main(["done", "分類を足した"]) == 0 and "空のままの行" not in capsys.readouterr().out
