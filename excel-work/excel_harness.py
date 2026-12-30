@@ -1195,7 +1195,7 @@ def put_back_extras(old: Path, new: Path) -> int:
     count, files = 0, {}
     with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
         now, was = drawings(b), drawings(a)
-        names = {v: k for k, v in renamed_sheets(Book(old), Book(new)).items()} if any(x not in now and EXTRA.search(a.read(src)) for x, (src, _) in was.items()) else {}
+        names = {v: k for k, v in true_renames(Book(old), Book(new)).items()} if any(x not in now and EXTRA.search(a.read(src)) for x, (src, _) in was.items()) else {}
         for sheet, (src, _) in was.items():
             got = EXTRA.findall(data := a.read(src))
             sheet = names.get(sheet, sheet)
@@ -1241,6 +1241,37 @@ def shape_text(x: bytes) -> str:
     return short(got, 20) or next((html.unescape(t.decode("utf-8", "replace")) for t in re.findall(rb'<xdr:cNvPr [^>]*name="([^"]*)"', x)), "図形")
 
 
+def drop_named(path: Path, words: str) -> int:
+    """「図形「…」は要らない」と了承されたものを、今のブックから消す（前の done が戻したあとでも消えるように）。"""
+    every = bool(re.search("図形|吹き出し|矢印|テキストボックス", words)) and bool(re.search("全部|すべて|全て", words)) and "「" not in words
+    lines = "スパークライン" in words
+    if not (every or lines or "「" in words) or not path.exists() or not by_openpyxl(path):
+        return 0
+    files, count = {}, 0
+    with zipfile.ZipFile(path) as z:
+        for part, pic in drawings(z).values():
+            if pic and (every or "「" in words):
+                data = z.read(pic)
+                gone = [m[0] for m in ANCHOR.finditer(data) if SHAPE.search(m[0]) and (every or (t := shape_text(m[0])) and f"「{t}」" in words)]
+                for x in gone:
+                    data = data.replace(x, b"", 1)
+                if gone:
+                    files[pic], count = data, count + len(gone)
+            if lines and EXTRA.search(data := z.read(part)):
+                files[part], count = re.sub(rb"<extLst>\s*</extLst>", b"", EXTRA.sub(b"", data)), count + 1
+        if not files:
+            return 0
+        tmp = path.with_name(path.name + ".tmp")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as c:
+            for i in z.infolist():
+                c.writestr(i, files.get(i.filename) or z.read(i))
+    for x in files.values():
+        ET.fromstring(x)
+    openpyxl.load_workbook(io.BytesIO(tmp.read_bytes())).close()
+    tmp.replace(path)
+    return count
+
+
 def put_back_shapes(old: Path, new: Path, words: str = "") -> list[str]:
     """openpyxl で保存すると落ちる図形（テキストボックス・矢印など）を、前のブックから戻す。openpyxl で保存したのでなければ、本人が消したものなので戻さない。"""
     if not by_openpyxl(new):
@@ -1248,7 +1279,7 @@ def put_back_shapes(old: Path, new: Path, words: str = "") -> list[str]:
     gone_all = bool(re.search("図形|吹き出し|矢印|テキストボックス", words)) and bool(re.search("全部|すべて|全て", words)) and "「" not in words
     with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
         was, now, files, count = drawings(a), drawings(b), {}, []
-        names = {v: k for k, v in renamed_sheets(Book(old), Book(new)).items()} if any(src and x not in now for x, (_, src) in was.items()) else {}
+        names = {v: k for k, v in true_renames(Book(old), Book(new)).items()} if any(src and x not in now for x, (_, src) in was.items()) else {}
         for sheet, (_, src) in was.items():
             sheet = names.get(sheet, sheet)
             if not src or sheet not in now:
@@ -1427,7 +1458,7 @@ def put_back_details(old: Path, new: Path) -> bool:
     files: dict[str, bytes] = {}
     with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
         was, now = drawings(a), drawings(b)
-        back = renamed_sheets(Book(old), Book(new)) if any(x not in was for x in now) else {}
+        back = true_renames(Book(old), Book(new)) if any(x not in was for x in now) else {}
         for sheet, (part, pic) in now.items():
             src, src_pic = was.get(back.get(sheet, sheet), (None, None))
             mine, left = notes_of(b, part), notes_of(a, src) if src else {}
@@ -1483,7 +1514,9 @@ def put_back_details(old: Path, new: Path) -> bool:
 
 
 C_NS = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
-CHART_F = re.compile(rb"(<(?:c:)?f>)([^<]*)(</(?:c:)?f>)")
+CHART_F = re.compile(rb"(<(?:\w+:)?f>)([^<]*)(</(?:\w+:)?f>)")
+for k_, v_ in (("c", C_NS[1:-1]), ("a", "http://schemas.openxmlformats.org/drawingml/2006/main"), ("r", R_NS)):
+    ET.register_namespace(k_, v_)
 
 
 def charts_of(z: zipfile.ZipFile) -> dict[str, list[str]]:
@@ -1559,7 +1592,7 @@ def put_back_charts(old: Path, new: Path) -> int:
         was, now = charts_of(a), charts_of(b)
         if not any(was.values()) or not any(now.values()):
             return 0
-        back = renamed_sheets(Book(old), Book(new)) if any(x not in was for x in now) else {}
+        back = true_renames(Book(old), Book(new)) if any(x not in was for x in now) else {}
         more: dict[str, bytes] = {}      # グラフの中に描いた図形の部品
         for sheet, parts_ in now.items():
             left, first, from_ = [], {}, {}      # first: 元の並び順 → グラフ、from_: 中身 → 元の部品
@@ -2087,8 +2120,10 @@ class Project:
                 seen.add(v["files"].get(name))
                 if (n := len(changes(Book(f), now))) < far:
                     far, best = n, v["n"]
-        if best:
+        if best or self.state.get("old_book"):
             self.state["old_book"] = best
+            if not best:
+                self.state.pop("old_book")
             self.write_state()
 
     def look_base(self) -> Path:
@@ -2264,6 +2299,11 @@ def replaced_sheet(old: Book, new: Book, sheet: str) -> bool:
     return sum(new.cells.get((sheet, *c[1:])) == v for c, v in mine) * 2 <= len(mine) or len(rest := [(c, v) for c, v in mine if countable(v) and c not in old.formulas]) > 3 and sum(new.cells.get((sheet, *c[1:])) == v for c, v in rest) * 4 < len(rest)
 
 
+def true_renames(old: Book, new: Book) -> dict[str, str]:
+    """名前だけを変えたシート。古い月を消して新しい月を足したもの（中身が違い、同じ作りのシートがほかにもある）は入れない。"""
+    return {s: was for s, was in renamed_sheets(old, new).items() if not (replaced_sheet(old, new, s) and any(t in old.sheets and same_heads(new, s, t) for t in new.sheets if t != s))}
+
+
 PLAIN_TOTAL = re.compile(r"=(?:SUM|AVERAGE|MAX|MIN|COUNT|MEDIAN|LARGE|SMALL|PRODUCT)\([^()]*\)", re.I)
 
 
@@ -2426,6 +2466,9 @@ def in_column(b: Book, c: Cell) -> bool:
 ONE_CELL = re.compile(r"=\$?[A-Z]{1,3}\$?\d+|=(?:'[^']+'|[^'!()+\-*/&,\"]+)!\$?[A-Z]{1,3}\$?\d+")
 
 
+CLOCK = re.compile(r"(?:\d+ days?, )?\d{1,3}:\d\d:\d\d(?:\.\d+)?")      # 時刻や経過時間として入っている値
+
+
 def text_at(b: Book, c: Cell) -> str:
     """セルの文字。=入力!A3 のように、ほかのセルの文字を写しているだけの式も読む。"""
     for _ in range(5):
@@ -2435,7 +2478,7 @@ def text_at(b: Book, c: Cell) -> str:
             c = at[:3]
             continue
         v = b.cells.get(c)
-        return v if isinstance(v, str) and not countable(v) else ""
+        return v if isinstance(v, str) and not countable(v) and not CLOCK.fullmatch(v) else ""
     return ""
 
 
@@ -2531,7 +2574,7 @@ def other_row(old: Book, new: Book, ch: dict[Cell, tuple]) -> list[tuple[list[Ce
 
 def alike(b: Book, s: str, t: str) -> bool:
     """2枚のシートが、同じ作りの表か（文字の半分以上が同じ場所にある）。"""
-    mine = [(c[1:], v) for c, v in b.cells.items() if c[0] == t and isinstance(v, str) and c not in b.formulas]
+    mine = [(c[1:], v) for c, v in b.cells.items() if c[0] == t and isinstance(v, str) and c not in b.formulas and not countable(v) and not CLOCK.fullmatch(v)]
     return len(mine) >= 2 and sum(b.cells.get((s, *k)) == v for k, v in mine) * 2 >= len(mine)
 
 
@@ -2548,7 +2591,7 @@ def same_heads(b: Book, s: str, t: str) -> bool:
 
 def new_sheets(old: Book, new: Book) -> list[tuple[list[Cell], str]]:
     """足したシートのうち、同じ作りのシートは使われているのに、どこからも使われていないものと、写した元の参照が残っているもの。"""
-    back, out = renamed_sheets(old, new), []
+    back, out = true_renames(old, new), []
     seen_from = collections.defaultdict(set)      # シート → それを見ている、ほかのシート
     for c in new.formulas:
         for b in new.refs(c)[0]:
@@ -2579,7 +2622,7 @@ def new_sheets(old: Book, new: Book) -> list[tuple[list[Cell], str]]:
 
 def old_rows_left(old: Book, new: Book) -> list[str]:
     """先月のシートを写して今月分を入れたとき、下に残った先月の行。"""
-    out, back = [], renamed_sheets(old, new)
+    out, back = [], true_renames(old, new)
 
     def inputs(s: str) -> dict[int, dict[int, object]]:
         got: dict[int, dict[int, object]] = collections.defaultdict(dict)
@@ -2606,9 +2649,29 @@ def old_rows_left(old: Book, new: Book) -> list[str]:
     return out[:3]
 
 
+def pivots_behind(new: Book, ch: dict[Cell, tuple]) -> list[str]:
+    """ピボットの元のデータを直した。ピボットの表は、本人が更新するまで前の数字のまま。"""
+    out = []
+    with zipfile.ZipFile(new.path) as z:
+        for n in z.namelist():
+            if not re.fullmatch(r"xl/pivotCache/pivotCacheDefinition\d+\.xml", n):
+                continue
+            x = next((x for x in ET.fromstring(z.read(n)).iter() if x.tag.endswith("}worksheetSource")), None)
+            if x is None:
+                continue
+            table = new.tables.get((x.get("name") or "").lower())
+            b = table[0] if table else parse_ref(x.get("ref") or "", x.get("sheet"))
+            hit = [c for c in ch if b and c[0] == b[0] and b[2] <= c[2] <= b[4]]
+            if not hit:
+                continue
+            more = [c for c in hit if c[1] == b[3] + 1 and c in new.cells and (c[0], b[3], c[2]) in new.cells]
+            out.append(f"ピボットの元のデータ（{box_text(b)}）を直した。ピボットの表は、本人が Excel で「データ → すべて更新」を押すまで前の数字のまま" + (f"。足した {more[0][1]} 行目は、元の範囲に入っていない（本人が「データソースの変更」で広げる）" if more else ""))
+    return list(dict.fromkeys(out))[:3]
+
+
 def bare_copies(old: Book, new: Book) -> list[str]:
     """足したシートに、同じ作りの前からあるシートの入力規則・条件付き書式・グラフが無い（copy_worksheet は写さない）。"""
-    out, back, things = [], renamed_sheets(old, new), collections.defaultdict(set)
+    out, back, things = [], true_renames(old, new), collections.defaultdict(set)
     for kind, b in attached(new):
         things[b[0]].add(kind)
     with zipfile.ZipFile(new.path) as z:
@@ -2979,13 +3042,19 @@ def left_by_rows(old: Book, new: Book, ch: dict[Cell, tuple], s: str) -> list[tu
         if len(moved) < 4 or len(moved) * 2 < len(rows):
             continue
         stay = []
+        used = lambda q: any((s, r, q) in old.cells for r in range(max(1, rows[0] - 1), rows[-1] + 1))
+        lo, hi = cols[0], cols[-1]
+        while lo > t[0] and used(lo - 1):
+            lo -= 1
+        while hi < t[1] and used(hi + 1):
+            hi += 1
 
         def top(q: int) -> str:      # 列のいちばん上の文字（見出し）
             r = rows[0]
             while (s, r - 1, q) in old.cells:
                 r -= 1
             return text_at(old, (s, r, q))
-        for q in range(t[0], t[1] + 1):
+        for q in range(lo, hi + 1):      # 空の列の向こうにある設定の表などは、並べ替える相手ではない
             a = {r: old.cells.get((s, r, q)) for r in rows}
             if q in cols or any((s, r, q) in old.formulas for r in rows) or any(new.cells.get((s, r, q)) != a[r] for r in rows) or all(a[r] == a[moved[r]] for r in moved):
                 continue
@@ -4021,6 +4090,8 @@ def ok(p: Project, book: Book, refs: list[str], was: str | None = None) -> int:
         learned = True
         p.learned = [*getattr(p, "learned", []), r]
         print(f"覚えた: {cell_name(c)}{label(book, c)} = {result_text(known[c])}")
+        if old and was and at:
+            print(f"  前は {a1(at)}{label(p.base_book, at)} の {read_test(old)[2]} を覚えていた。別の数字を指していれば、ok 正しい場所 --from {cell_name(c)} で直す")
         if old and not was and at and renamed(p.base_book, book, at, c):
             print(f"  前に覚えていた{label(p.base_book, at)}は、これからは見張らない。続けて見張るなら ok 今の場所 で覚える")
     if bad and not learned:
@@ -4106,6 +4177,8 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
     """直したあとの仕上げを1回で済ませる: グラフの修復・点検・記録・保存・報告。"""
     if p.book_path.exists():
         by_openpyxl(p.book_path)      # 壊れたファイルなら、ここで止まる
+    if removed_ok and p.source is None and (n_ := drop_named(p.book_path, removed_ok)):
+        print(f"了承された図形やスパークラインを消した（{n_} 個）")
     kept_ = {v["files"].get(p.state["book"]) for v in p.state["versions"]}
     touched = p.source is None and p.book_path.exists() and digest(p.book_path.read_bytes()) not in kept_      # 版の中身そのまま（戻したものなど）なら、落ちた部品は無いので触らない
     if touched and none_added(p.look_base(), p.book_path) and not chart_texts(p.look_base())["None"]:
@@ -4116,7 +4189,7 @@ def finish(p: Project, message: str, removed_ok: str | None) -> int:
         print(f"保存で落ちた図形 {len(back_)} 個を、前のブックから戻した（{'、'.join(f'「{x}」' for x in back_[:5])}。位置は前のまま。行や列を足したなら、本人が Excel で見て動かす）。"
               f"消すよう頼まれたものなら done に --removed-ok \"図形「{back_[0]}」は要らない\"（全部なら \"図形は全部要らない\"）を付ける")
     if touched and "スパークライン" not in (removed_ok or "") and put_back_extras(p.look_base(), p.book_path):
-        print("保存で落ちたスパークラインを、前のブックから戻した（場所は前のまま。行や列を動かしたなら、本人が Excel で見る）")
+        print("保存で落ちたスパークラインを、前のブックから戻した（場所は前のまま。行や列を動かしたなら、本人が Excel で見る。消すよう頼まれたものなら done に --removed-ok \"スパークラインは要らない\" を付ける）")
     if touched:
         put_back_details(p.look_base(), p.book_path)
         even_columns(p.book_path)
@@ -4789,6 +4862,9 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             text, was_ = str(book.cells[c]).strip(), before_(c)
             if re.fullmatch(r"\d\d:\d\d:\d\d(?:\.\d+)?|\d{4}-\d\d-\d\dT[\d:.]+", text):      # 時刻や日付として入っている
                 continue
+            if isinstance(v, str) and CLOCK.fullmatch(v) and re.fullmatch(r"\d{1,2}[:：]\d\d", text):      # 上は時刻なのに、文字で入れた（時刻や経過時間の値なら、秒まで付く）
+                wrong.append(c)
+                continue
             if isinstance(was_, str) and not formula_of(was_) and not re.match(r"\d{4}-\d\d-\d\d|\d\d:\d\d:\d\d", was_) and (unit(was_.strip()) or not unit(text)):
                 continue      # 前から文字の欄（「60日」→「30日」など）
             if isinstance(v, str) and re.match(r"\d{4}-\d\d-\d\d", v) and (as_time(text) and "/" in text or re.fullmatch(r"\d{1,2}/\d{1,2}|(?:\d{4}年)?\d{1,2}月\d{1,2}日", text)) or number(v) and plain(text):
@@ -4806,7 +4882,7 @@ def check(p: Project, book: Book, items: list[Item], removed_ok: str | None = No
             ng.append(f"数や日付が、文字として入っている: {some(wrong)}（例: {short(book.cells[wrong[0]], 20)}）。合計などに入らないので、数か日付で入れ直す（「円」などは表示形式で付ける）")
         if bad_size := [c for c in book.formulas if c in ch and uneven(book, c)]:
             ng.append(f"SUMIFS などで、範囲の大きさがそろっていない: {some(bad_size)}。Excel ではエラーになる（IFERROR で隠れる）。同じ行数にそろえる")
-        for text in reversed(links_off(old, book) + lost_rows(old, book, ch) + odd_changes(old, book, ch, gone) + looks_changed(old, book, ch) + old_rows_left(old, book) + bare_copies(old, book)):
+        for text in reversed(links_off(old, book) + lost_rows(old, book, ch) + odd_changes(old, book, ch, gone) + looks_changed(old, book, ch) + old_rows_left(old, book) + bare_copies(old, book) + pivots_behind(book, ch)):
             warn.insert(0, text)
         slipped, grown = not_followed(old, book, ch)
         doubts += slipped
@@ -5697,7 +5773,8 @@ def to_keep(root: Path) -> str:
     first = root / f"{HISTORY}_{got['versions'][0]['n']:04d}_{got['book']}"
     if (not first.exists() or not by_openpyxl(first)) and all(v["files"].get(got["book"]) == got["versions"][0]["files"].get(got["book"]) for v in got["versions"]):
         return f"■ 残すファイル（次の会話で要る。残る場所へ、ファイルごと上書き保存する）: {names[1]}\n  （ブックは変えていないので、今あるもののままでよい。履歴と設計書は {names[1]} に入っている。ほかのファイルは残さない。古いものが混ざる元になる）"
-    return f"■ 残すファイル（次の会話で要る。残る場所へ、ファイルごと上書き保存する）: {'、'.join(names)}\n  （履歴・設計書{'・作成用のコード' if got.get('py') else ''}は {HISTORY}_{PACK} に入っている。ほかのファイルは残さない。古いものが混ざる元になる）"
+    return f"■ 残すファイル（次の会話で要る。残る場所へ、ファイルごと上書き保存する）: {'、'.join(names)}\n  （履歴・設計書{'・作成用のコード' if got.get('py') else ''}は {HISTORY}_{PACK} に入っている。ほかのファイルは残さない。古いものが混ざる元になる）" + (
+        "\n  （本人に伝える: ブックは Excel で開くと計算される。プレビューや、上に「編集を有効にする」と出ている間は、合計が空か 0 に見えることがある）" if zipfile.is_zipfile(root / got["book"]) and by_openpyxl(root / got["book"]) else "")
 
 
 def keep_tools(root: Path) -> None:

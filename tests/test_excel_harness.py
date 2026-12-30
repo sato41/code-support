@@ -5975,3 +5975,126 @@ def test_blanks_in_an_inserted_column_are_told(tmp_path, monkeypatch, capsys):
     make_(True)
     capsys.readouterr()
     assert h.main(["done", "分類を足した"]) == 0 and "空のままの行" not in capsys.readouterr().out
+
+
+@needs_office
+def test_month_swap_does_not_carry_the_old_sheets_shapes(tmp_path, monkeypatch, capsys):
+    from openpyxl.worksheet.datavalidation import DataValidation
+    monkeypatch.chdir(tmp_path)
+    month = lambda m: {f"{m}月!A1": "日", f"{m}月!B1": "数", **{f"{m}月!A{r}": datetime.date(2026, m, r) for r in range(2, 10)}, **{f"{m}月!B{r}": m * 100 + r * r for r in range(2, 10)}, f"{m}月!A10": "計", f"{m}月!B10": "=SUM(B2:B9)"}
+    write_book({**month(9), **month(10), **month(11)})
+    wb = openpyxl.load_workbook("book.xlsx")
+    for ws in wb:
+        dv = DataValidation(type="whole", operator="greaterThan", formula1="0")
+        dv.add("B2:B9")
+        ws.add_data_validation(dv)
+    wb.save("book.xlsx")
+    add_shapes("book.xlsx", ["9月は棚卸し"])
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    ws = wb.copy_worksheet(wb["11月"])
+    ws.title = "12月"
+    for r in range(2, 10):
+        ws[f"A{r}"], ws[f"B{r}"] = datetime.date(2026, 12, r), 1200 + r * r
+    del wb["9月"]
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    code = h.main(["done", "9月を消して12月を足した"])
+    out = capsys.readouterr().out
+    assert code == 1 and "図形 1→0" in out and h.parts(Path("book.xlsx"))["図形"] == 0, out
+    capsys.readouterr()
+    code = h.main(["done", "9月を消して12月を足した", "--removed-ok", "9月は要らない"])
+    out = capsys.readouterr().out
+    assert "足したシート「12月」に、同じ作りの「11月」にある入力規則が無い" in out, out
+
+
+@needs_office
+def test_renamed_sheet_with_new_numbers_keeps_its_shapes(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    month = lambda m: {f"{m}月!A1": "日", f"{m}月!B1": "数", **{f"{m}月!A{r}": datetime.date(2026, m, r) for r in range(2, 10)}, **{f"{m}月!B{r}": m * 100 + r * r for r in range(2, 10)}}
+    write_book(month(9))
+    add_shapes("book.xlsx", ["注意"])
+    assert h.main(["brief", "x"]) == 0
+    write_book(month(10))
+    assert h.main(["done", "10月分にした"]) == 0, capsys.readouterr().out
+    assert h.parts(Path("book.xlsx"))["図形"] == 1
+
+
+@needs_office
+def test_shape_is_removed_as_the_screen_says(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    add_shapes("book.xlsx", ["注意", "矢印"])
+    assert h.main(["brief", "x"]) == 0
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["C2"] = 11
+    wb.save("book.xlsx")
+    capsys.readouterr()
+    assert h.main(["done", "注意書きを消した"]) == 0
+    assert '--removed-ok "図形「注意」は要らない"' in capsys.readouterr().out
+    assert h.main(["done", "注意書きを消した", "--removed-ok", "図形「注意」は要らない"]) == 0, capsys.readouterr().out
+    assert h.parts(Path("book.xlsx"))["図形"] == 1 and "矢印" in read_part("book.xlsx", "xl/drawings/drawing")
+    wb = openpyxl.load_workbook("book.xlsx")
+    wb["明細"]["C2"] = 12
+    wb.save("book.xlsx")
+    assert h.main(["done", "直した"]) == 0 and h.parts(Path("book.xlsx"))["図形"] == 1
+
+
+@needs_office
+def test_pivot_source_edit_is_told(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    new = h.Book(Path("book.xlsx"))
+    repack("book.xlsx", lambda f: f.update({"xl/pivotCache/pivotCacheDefinition1.xml": '<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheSource type="worksheet"><worksheetSource ref="A1:D4" sheet="明細"/></cacheSource></pivotCacheDefinition>'.encode()}))
+    new = h.Book(Path("book.xlsx"))
+    out = h.pivots_behind(new, {("明細", 2, 3): (10, 11), ("明細", 5, 1): (None, "x")})
+    assert len(out) == 1 and "すべて更新" in out[0] and "足した 5 行目" in out[0]
+    assert h.pivots_behind(new, {("ほか", 2, 3): (1, 2)}) == []
+
+
+@needs_office
+def test_clock_typed_as_text_is_stopped_and_days_name_the_rows(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    base = {"勤務!A1": "日", "勤務!B1": "出", "勤務!C1": "退", "勤務!D1": "実働", **{f"勤務!A{r}": datetime.date(2026, 4, r) for r in range(2, 9)}, **{f"勤務!B{r}": datetime.time(9, r) for r in range(2, 9)}, **{f"勤務!C{r}": datetime.time(18, r) for r in range(2, 9)}, **{f"勤務!D{r}": f"=C{r}-B{r}" for r in range(2, 9)}}
+    write_book(base)
+    assert h.main(["brief", "x"]) == 0
+    row = {"勤務!A9": datetime.date(2026, 4, 9), "勤務!C9": datetime.time(18, 0), "勤務!D9": "=C9-B9"}
+    write_book({**base, **row, "勤務!B9": "9:30"})
+    capsys.readouterr()
+    assert h.main(["done", "1日足した"]) == 1 and "勤務!B9" in (out := capsys.readouterr().out) and "✕" in out, out
+    write_book({**base, **row, "勤務!B9": datetime.time(9, 30)})
+    capsys.readouterr()
+    assert h.main(["done", "1日足した"]) == 0 and "勤務!D9（2026-04-09・実働）" in (out := capsys.readouterr().out) and "編集を有効にする" in out, out
+
+
+@needs_office
+def test_settings_beside_the_table_are_not_part_of_the_sort(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    rows = [("x", 9, 3), ("y", 4, 8), ("x", 7, 1), ("y", 2, 6), ("x", 5, 5), ("y", 1, 9)]
+    make_ = lambda order: write_book({**{f"表!{c}1": v for c, v in zip("ABC", ["組", "数", "番"])}, **{f"表!{c}{r}": v for r, x in enumerate(order, 2) for c, v in zip("ABC", x)}, "表!E1": "値", "表!F1": 50, "表!E2": "率", "表!F2": 0.1, "表!E3": "枠", "表!F3": 7})
+    make_(rows)
+    assert h.main(["brief", "x"]) == 0
+    make_(sorted(rows, key=lambda x: x[1]))
+    assert h.main(["done", "数の順にした"]) == 0, capsys.readouterr().out
+
+
+@needs_office
+def test_moving_a_known_number_shows_what_it_was(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_book(bill(ITEMS))
+    total = f"明細!D{len(ITEMS) + 2}"
+    assert h.main(["brief", "x"]) == 0 and h.main(["ok", total]) == 0
+    capsys.readouterr()
+    assert h.main(["ok", "明細!D2", "--from", total]) == 0
+    assert f"前は {total}（" in (out := capsys.readouterr().out) and "を覚えていた" in out, out
+
+
+@needs_office
+@pytest.mark.parametrize("unit", [lambda h_, m: datetime.time(h_, m), lambda h_, m: datetime.timedelta(hours=h_, minutes=m)])
+def test_real_times_are_not_taken_for_text(tmp_path, monkeypatch, capsys, unit):
+    monkeypatch.chdir(tmp_path)
+    make_ = lambda n: write_book({"勤務!A1": "名", "勤務!B1": "出", "勤務!C1": "退", "勤務!D1": "実働", **{f"勤務!A{r}": f"人{r}" for r in range(2, n)}, **{f"勤務!B{r}": unit(9, 0) for r in range(2, n)}, **{f"勤務!C{r}": unit(18, r) for r in range(2, n)}, **{f"勤務!D{r}": f"=C{r}-B{r}" for r in range(2, n)}})
+    make_(9)
+    assert h.main(["brief", "x"]) == 0
+    make_(12)
+    assert h.main(["done", "3人足した"]) == 0, capsys.readouterr().out
